@@ -102,7 +102,7 @@ npx skills add osodevops/ms-teams-cli --skill teams-cli-messaging
 | `teams-cli-setup` | Install, sign in, profiles, CI auth, JSON envelope and exit codes |
 | `teams-cli-messaging` | Read, send and reply in chats and channels, attachments, files |
 | `teams-cli-admin` | Teams, channels, members, tags, apps and tabs |
-| `teams-cli-automation` | Presence, meetings, notifications, webhooks and polling |
+| `teams-cli-automation` | Presence, meetings, calendar and free time, notifications, webhooks and polling |
 
 ## Documentation
 
@@ -262,7 +262,8 @@ Default delegated login asks for chat, channel-send, discovery, user lookup,
 and presence scopes. It intentionally does not request
 `ChannelMessage.Read.All`, because Microsoft marks that delegated scope as
 admin-consent required. Use `--scopes` or a customer-owned app when a workflow
-needs channel message reads.
+needs channel message reads. It does not request `Calendars.Read` either; the
+`calendar` commands need it, so add it with `--scopes` (see [Calendar](#calendar)).
 
 A session created before a scope was added to this default set keeps the
 scopes it was granted. Run `teams auth login` again to consent to a newly
@@ -651,6 +652,56 @@ teams meeting delete <meeting-id>
 teams meeting join-url <meeting-id>
 teams meeting attendance <meeting-id>
 ```
+
+### Calendar
+
+Read-only: what is in your calendar and when you are free. `meeting list` shows only online
+meetings you created; `calendar` reads every event in your default calendar, with each
+occurrence of a recurring meeting.
+
+```bash
+teams calendar list
+teams calendar list --from 2026-03-16 --to 2026-03-21 --tz Europe/London --all-pages
+teams calendar list --from 2026-03-16T09:00:00Z --to 2026-03-16T17:30:00Z \
+  --response accepted --response organizer --show-as busy --show-as oof
+teams calendar get <event-id> --tz Europe/London
+teams calendar free --from 2026-03-16T09:00 --to 2026-03-16T17:30 --tz Europe/London --duration 30
+teams calendar busy --from 2026-03-16T09:00 --to 2026-03-16T17:30 --tz Europe/London
+```
+
+These commands need the delegated permission `Calendars.Read`, which is not in the default
+login scopes. Sign in with it once (keep the scopes your other commands use):
+
+```bash
+teams auth login --scopes "User.Read Team.ReadBasic.All Channel.ReadBasic.All ChannelMessage.Send Chat.ReadWrite ChatMessage.Send ChatMessage.Read User.ReadBasic.All Presence.Read.All Presence.ReadWrite offline_access Calendars.Read"
+```
+
+Without it Graph answers 403 and the command exits 4 (`PERMISSION_DENIED`) with a hint that
+names the scope and this login.
+
+- `--from` and `--to` are ISO 8601. With an offset or `Z` they are exact. Without one
+  (`2026-03-16T09:00`, `2026-03-16`) they are read in the `--tz` zone; a bare date is the start
+  of that day. Without `--from` the range starts now; without `--to` it ends at the end of the
+  day `--from` is in.
+- `--tz` takes an IANA name such as `Europe/London` and defaults to the system time zone. `list`
+  and `get` send it to Graph as `Prefer: outlook.timezone`, so `start` and `end` come back as
+  wall-clock times in that zone (`{"dateTime": "2026-03-16T09:00:00.0000000", "timeZone":
+  "Europe/London"}`). `free` and `busy` print RFC 3339 times with that zone's offset.
+- `list` leaves cancelled events out unless `--include-cancelled` is given. `--response`
+  (`accepted`, `tentative`, `organizer`, `declined`, `none`) and `--show-as` (`busy`,
+  `tentative`, `free`, `oof`, `workingElsewhere`) can be repeated. They filter after the events
+  are fetched, so a page can hold fewer events than `--page-size`: add `--all-pages` to see
+  every match in the range.
+- `free` lists the gaps of at least `--duration` minutes; `busy` lists the merged busy intervals
+  with the events behind each. An event blocks when you organize it or have accepted or
+  tentatively accepted it, and it is not cancelled and not shown as free. Events you declined or
+  have not answered do not block. `--ignore-tentative` lets events you tentatively accepted, or
+  that show as tentative, not block. Both read every event in the range whatever `--page-size`
+  is, and neither applies working hours: pass the hours you mean as `--from` and `--to`.
+- JSON events keep `id`, `subject`, `start`, `end`, `isAllDay`, `showAs`,
+  `responseStatus.response`, `isCancelled`, `isOnlineMeeting`, `onlineMeeting.joinUrl`,
+  `organizer` and `location`; `get` adds `attendees` (with each `status.response`) and
+  `bodyPreview`.
 
 ### Notifications
 
