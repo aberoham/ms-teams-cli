@@ -137,11 +137,26 @@ impl GraphClient {
 
     /// GET request with retry logic.
     pub async fn get<T: DeserializeOwned>(&self, url: &str, query: &[(&str, &str)]) -> Result<T> {
+        self.get_with_headers(url, query, &[]).await
+    }
+
+    /// GET request that also sends `headers`, such as `Prefer`.
+    pub async fn get_with_headers<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+        headers: &[(&str, &str)],
+    ) -> Result<T> {
         self.request_with_retry(PostKind::NotPost, |this| {
-            this.http
+            let mut request = this
+                .http
                 .get(url)
                 .header("Authorization", this.token.bearer_header())
-                .query(query)
+                .query(query);
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            request
         })
         .await
     }
@@ -179,6 +194,31 @@ impl GraphClient {
             Ok(Page::complete(self.get_all_pages(url, query).await?))
         } else {
             let resp: PageResponse<T> = self.get(url, query).await?;
+            Ok(resp.into())
+        }
+    }
+
+    /// [`Self::get_paged`] that sends `headers` with the first request and with every
+    /// `@odata.nextLink` it follows. Graph does not carry a `Prefer` header over into the next
+    /// link, so a later page fetched without it would answer in another shape.
+    pub async fn get_paged_with_headers<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+        headers: &[(&str, &str)],
+        pagination: &PaginationOpts,
+    ) -> Result<Page<T>> {
+        let top_str = pagination.page_size.to_string();
+        let mut full_query: Vec<(&str, &str)> = query.to_vec();
+        full_query.push(("$top", &top_str));
+
+        if pagination.all_pages {
+            Ok(Page::complete(
+                self.get_all_pages_with_headers(url, &full_query, headers)
+                    .await?,
+            ))
+        } else {
+            let resp: PageResponse<T> = self.get_with_headers(url, &full_query, headers).await?;
             Ok(resp.into())
         }
     }
@@ -462,16 +502,26 @@ impl GraphClient {
         url: &str,
         query: &[(&str, &str)],
     ) -> Result<Vec<T>> {
+        self.get_all_pages_with_headers(url, query, &[]).await
+    }
+
+    /// [`Self::get_all_pages`] that sends `headers` with every page request.
+    pub async fn get_all_pages_with_headers<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<T>> {
         let pb = crate::output::progress::paging_bar();
 
         let mut all_items: Vec<T> = Vec::new();
-        let first_page: PageResponse<T> = self.get(url, query).await?;
+        let first_page: PageResponse<T> = self.get_with_headers(url, query, headers).await?;
         all_items.extend(first_page.value);
         pb.inc(1);
 
         let mut next = first_page.next_link;
         while let Some(ref next_url) = next {
-            let page: PageResponse<T> = self.get(next_url, &[]).await?;
+            let page: PageResponse<T> = self.get_with_headers(next_url, &[], headers).await?;
             all_items.extend(page.value);
             pb.inc(1);
             next = page.next_link;

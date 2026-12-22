@@ -2694,3 +2694,263 @@ fn chat_members_add_documented_history_forms_parse() {
             .code(3);
     }
 }
+
+#[test]
+fn calendar_help_lists_the_read_only_commands() {
+    teams()
+        .args(["calendar", "--help"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("list")
+                .and(predicate::str::contains("get"))
+                .and(predicate::str::contains("free"))
+                .and(predicate::str::contains("busy")),
+        );
+}
+
+/// The scope is not in the default login scopes, so `--help` has to say which one is needed.
+#[test]
+fn calendar_list_help_names_the_flags_and_the_scope() {
+    teams()
+        .args(["calendar", "list", "--help"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("--from <FROM>")
+                .and(predicate::str::contains("--to <TO>"))
+                .and(predicate::str::contains("--tz <IANA_NAME>"))
+                .and(predicate::str::contains("--response <RESPONSE>"))
+                .and(predicate::str::contains("--show-as <SHOW_AS>"))
+                .and(predicate::str::contains("--include-cancelled"))
+                .and(predicate::str::contains("workingElsewhere"))
+                .and(predicate::str::contains("Calendars.Read")),
+        );
+}
+
+#[test]
+fn help_json_includes_the_calendar_commands() {
+    let result = teams().arg("--help-json").assert().success();
+    let help: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    let calendar = help["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|command| command["name"] == "calendar")
+        .unwrap();
+    let subcommands = calendar["subcommands"].as_array().unwrap();
+    let names: Vec<&str> = subcommands
+        .iter()
+        .map(|command| command["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["list", "get", "free", "busy"]);
+
+    let flags = |name: &str| -> Vec<String> {
+        subcommands
+            .iter()
+            .find(|command| command["name"] == name)
+            .unwrap()["flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|flag| flag["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    for flag in [
+        "--from",
+        "--to",
+        "--tz",
+        "--response",
+        "--show-as",
+        "--include-cancelled",
+    ] {
+        assert!(flags("list").iter().any(|name| name == flag), "list {flag}");
+    }
+    for flag in ["--from", "--to", "--tz", "--duration", "--ignore-tentative"] {
+        assert!(flags("free").iter().any(|name| name == flag), "free {flag}");
+    }
+    assert!(flags("busy")
+        .iter()
+        .any(|name| name == "--ignore-tentative"));
+    assert!(flags("get").iter().any(|name| name == "--tz"));
+}
+
+/// Times and zone names are checked before a token is resolved, so a mistyped one is a usage
+/// error (exit code 2) and not an authentication failure (3). Piped stdout is JSON, so the
+/// message is in the error envelope there.
+#[test]
+fn calendar_rejects_bad_times_and_zones_before_it_needs_credentials() {
+    teams()
+        .args(["calendar", "list", "--tz", "GMT Standard Time"])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("IANA time zone name"));
+
+    teams()
+        .args(["calendar", "get", "event-id", "--tz", "Mars/Olympus"])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("IANA time zone name"));
+
+    teams()
+        .args(["calendar", "list", "--from", "tomorrow", "--tz", "UTC"])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("ISO 8601"));
+
+    for command in ["list", "busy"] {
+        teams()
+            .args([
+                "calendar",
+                command,
+                "--from",
+                "2026-01-15T17:00:00Z",
+                "--to",
+                "2026-01-15T09:00:00Z",
+            ])
+            .assert()
+            .code(2)
+            .stdout(predicate::str::contains("--to").and(predicate::str::contains("after")));
+    }
+
+    // 01:30 does not exist in London on the night the clocks go forward.
+    teams()
+        .args([
+            "calendar",
+            "free",
+            "--from",
+            "2027-03-28T01:30",
+            "--tz",
+            "Europe/London",
+            "--duration",
+            "30",
+        ])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("clocks skip"));
+}
+
+#[test]
+fn calendar_usage_errors_keep_the_json_envelope() {
+    let result = teams()
+        .args(["calendar", "list", "--tz", "Nowhere", "--output", "json"])
+        .assert()
+        .code(2);
+    let envelope: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(envelope["success"], false);
+    assert_eq!(envelope["error"]["code"], "INVALID_INPUT");
+}
+
+#[test]
+fn calendar_list_rejects_unknown_filter_values() {
+    teams()
+        .args(["calendar", "list", "--response", "maybe"])
+        .assert()
+        .code(2)
+        .stderr(
+            predicate::str::contains("accepted")
+                .and(predicate::str::contains("tentative"))
+                .and(predicate::str::contains("organizer"))
+                .and(predicate::str::contains("declined")),
+        );
+
+    teams()
+        .args(["calendar", "list", "--show-as", "away"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("workingElsewhere").and(predicate::str::contains("oof")));
+}
+
+#[test]
+fn calendar_free_needs_a_positive_duration() {
+    teams()
+        .args(["calendar", "free", "--tz", "UTC"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("--duration <MINUTES>"));
+
+    for duration in ["0", "-15", "half"] {
+        teams()
+            .args(["calendar", "free", "--duration", duration])
+            .assert()
+            .code(2);
+    }
+}
+
+/// The documented forms parse; they then stop at authentication (exit code 3).
+#[test]
+fn documented_calendar_commands_parse_before_authentication() {
+    let commands: [&[&str]; 8] = [
+        &["calendar", "list"],
+        &[
+            "calendar",
+            "list",
+            "--from",
+            "2026-01-15T09:00:00Z",
+            "--to",
+            "2026-01-15T17:30:00Z",
+            "--tz",
+            "Europe/London",
+        ],
+        &[
+            "calendar",
+            "list",
+            "--from",
+            "2026-01-15",
+            "--to",
+            "2026-01-17",
+            "--tz",
+            "Europe/London",
+            "--response",
+            "accepted",
+            "--response",
+            "organizer",
+            "--show-as",
+            "busy",
+            "--show-as",
+            "oof",
+            "--show-as",
+            "workingElsewhere",
+            "--include-cancelled",
+            "--all-pages",
+        ],
+        &["calendar", "get", "AAMkAGI2=", "--tz", "Europe/London"],
+        &[
+            "calendar",
+            "free",
+            "--from",
+            "2026-01-15T09:00",
+            "--to",
+            "2026-01-15T17:30",
+            "--tz",
+            "Europe/London",
+            "--duration",
+            "30",
+        ],
+        &[
+            "calendar",
+            "free",
+            "--duration",
+            "60",
+            "--ignore-tentative",
+            "--tz",
+            "UTC",
+        ],
+        &[
+            "calendar",
+            "busy",
+            "--from",
+            "2026-01-15T09:00:00+01:00",
+            "--to",
+            "2026-01-15T17:30:00+01:00",
+        ],
+        &["calendar", "busy", "--ignore-tentative", "--tz", "UTC"],
+    ];
+    for args in commands {
+        teams()
+            .args(args)
+            .args(["--output", "json"])
+            .assert()
+            .code(3);
+    }
+}
