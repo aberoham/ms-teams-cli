@@ -94,6 +94,14 @@ These permissions cover the current chat read/write, channel-send, team/channel 
 teams auth login --device-code --scopes "User.Read ChannelMessage.Read.All offline_access"
 ```
 
+The default does not include `Calendars.Read` either. The read-only `teams calendar` commands (`list`, `get`, `free`, `busy`) need it, and Microsoft does not mark it admin-consent required. Add it to the default set when signing in:
+
+```bash
+teams auth login --scopes "User.Read Team.ReadBasic.All Channel.ReadBasic.All ChannelMessage.Send Chat.ReadWrite ChatMessage.Send ChatMessage.Read User.ReadBasic.All Presence.Read.All Presence.ReadWrite offline_access Calendars.Read"
+```
+
+Without it Graph answers 403 and the command exits 4 with a hint that names the scope.
+
 Downloading message file attachments (`teams message attachments download` on
 `reference` attachments stored in SharePoint/OneDrive) additionally requires
 the `Files.Read.All` delegated scope. Inline images and code snippets need no
