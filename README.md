@@ -685,8 +685,8 @@ login scopes. Sign in with it once (keep the scopes your other commands use):
 teams auth login --scopes "User.Read Team.ReadBasic.All Channel.ReadBasic.All ChannelMessage.Send Chat.ReadWrite ChatMessage.Send ChatMessage.Read User.ReadBasic.All Presence.Read.All Presence.ReadWrite offline_access Calendars.Read"
 ```
 
-If Graph refuses the read (403), the command exits 4 (`PERMISSION_DENIED`) with a hint that
-names the scope and this login.
+If Graph refuses the read (403), the command exits 4 (`PERMISSION_DENIED`). When the token lacks
+the permission, a hint names it and says how to get it.
 
 - `--from` and `--to` are ISO 8601. With an offset or `Z` they are exact. Without one
   (`2026-03-16T09:00`, `2026-03-16`) they are read in the `--tz` zone; a bare date is the start

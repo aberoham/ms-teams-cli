@@ -447,7 +447,7 @@ which is not in the default login scopes; add it with
 .B teams auth login \-\-scopes
 (see
 .BR teams-auth (7)).
-If Graph refuses the read (403), the command exits 4 with a hint that names the scope.
+If Graph refuses the read (403), the command exits 4; when the token lacks the scope, a hint names it and says how to get it.
 .PP
 .B calendar list
 reads the events of the default calendar in a time range, with each occurrence of a recurring

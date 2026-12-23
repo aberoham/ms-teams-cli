@@ -154,7 +154,7 @@ pub fn fetch_range(from: Timestamp, to: Timestamp, tz: &TimeZone) -> (Timestamp,
         .ok()
         .and_then(utc_day);
     // `to` is not in the range: at midnight, the last day is the one before.
-    let last_day_starts = utc_day(tz.to_datetime(to - second).date());
+    let last_day_starts = utc_day(tz.to_datetime(to - SignedDuration::from_nanos(1)).date());
     (
         first_day_ends.map_or(from, |end| from.min(end - second)),
         last_day_starts.map_or(to, |start| to.max(start + second)),
@@ -786,6 +786,12 @@ mod tests {
         // All of the 22nd in Tokyo already touches the 22nd in UTC, and has no need of the 23rd.
         let (from, to) = (utc("2026-12-21T15:00:00Z"), utc("2026-12-22T15:00:00Z"));
         assert_eq!(fetch_range(from, to, &zone("Asia/Tokyo")), (from, to));
+        // Half a second into the 22nd is on the 22nd.
+        let (from, to) = (utc("2026-12-21T14:00:00Z"), utc("2026-12-21T15:00:00.5Z"));
+        assert_eq!(
+            fetch_range(from, to, &zone("Asia/Tokyo")),
+            (from, utc("2026-12-22T00:00:01Z"))
+        );
         // A working day in London needs nothing more.
         let (from, to) = day();
         assert_eq!(fetch_range(from, to, &london()), (from, to));

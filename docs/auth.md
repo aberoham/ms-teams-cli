@@ -100,7 +100,7 @@ The default does not include `Calendars.Read` either. The read-only `teams calen
 teams auth login --scopes "User.Read Team.ReadBasic.All Channel.ReadBasic.All ChannelMessage.Send Chat.ReadWrite ChatMessage.Send ChatMessage.Read User.ReadBasic.All Presence.Read.All Presence.ReadWrite offline_access Calendars.Read"
 ```
 
-If Graph refuses the read (403), the command exits 4 with a hint that names the scope.
+If Graph refuses the read (403), the command exits 4; when the token lacks the scope, a hint names it and says how to get it.
 
 Downloading message file attachments (`teams message attachments download` on
 `reference` attachments stored in SharePoint/OneDrive) additionally requires

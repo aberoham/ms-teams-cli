@@ -3465,3 +3465,29 @@ fn calendar_list_reads_past_the_first_page_without_all_pages() {
     assert_eq!(subjects, ["Leave", "Early"]);
     assert_eq!(envelope["metadata"]["has_more"], false);
 }
+
+#[test]
+fn calendar_get_and_plain_list_give_times_in_the_readers_zone() {
+    let early = |_: &str| ("200 OK", leave_and_meetings()["value"][0].clone());
+    let args = ["get", "Early", "--tz", "Asia/Tokyo", "--output", "json"];
+    let (output, _) = calendar_against_graph(early, &args);
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        envelope["data"]["start"],
+        serde_json::json!({ "dateTime": "2026-12-22T08:00:00.0000000", "timeZone": "Asia/Tokyo" })
+    );
+
+    let args = [
+        "list",
+        "--from",
+        "2026-12-22",
+        "--tz",
+        "Asia/Tokyo",
+        "--output",
+        "plain",
+    ];
+    let (output, _) = calendar_against_graph(|_| ("200 OK", leave_and_meetings()), &args);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("2026-12-22T08:00:00.0000000"), "{text}");
+    assert!(!text.contains("2026-12-21T23:00"), "{text}");
+}
