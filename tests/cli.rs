@@ -22,9 +22,9 @@ fn teams_process() -> std::process::Command {
     cmd.env_remove("TEAMS_CLI_REDIRECT_URI");
     cmd.env_remove("TEAMS_CLI_ACCESS_TOKEN");
     cmd.env_remove("TEAMS_CLI_TOKEN_STORE");
-    // Holding presence would send a write to Graph before commands that a test
-    // expects to fail locally; `presence_hold_*` tests opt back in.
-    cmd.env("TEAMS_CLI_APPEAR_OFFLINE", "true");
+    // Holding presence is off by default; a developer who turned it on must not
+    // change what the tests send.
+    cmd.env_remove("TEAMS_CLI_HOLD_PRESENCE");
     cmd
 }
 
@@ -2328,16 +2328,51 @@ fn auth_status_reports_an_unreadable_store_as_a_storage_error() {
 
 /// A proxy that inspects TLS, the way corporate networks run them: it answers `CONNECT`, then
 /// terminates TLS itself with a certificate for the requested host signed by its own root, which
-/// no public trust store contains. A request that gets through the handshake is answered with
-/// Graph's 401, so a CLI that trusts the root exits 3 and one that does not exits 7.
+/// no public trust store contains. From [`InspectingProxy::start`], a request that gets through
+/// the handshake is answered with Graph's 401, so a CLI that trusts the root exits 3 and one that
+/// does not exits 7. [`InspectingProxy::answering`] lets a test play Graph instead.
 struct InspectingProxy {
     url: String,
     root_pem: String,
-    requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<ProxiedRequest>>>,
+}
+
+/// A request that reached [`InspectingProxy`] inside TLS.
+#[derive(Clone, Debug)]
+struct ProxiedRequest {
+    /// The request line, such as `GET /v1.0/me HTTP/1.1`.
+    line: String,
+    body: String,
+}
+
+/// A whole HTTP/1.1 response for [`InspectingProxy::answering`]. Each proxied connection carries
+/// one request, so the response closes it.
+fn http_reply(status: &str, headers: &[(&str, &str)], body: &str) -> String {
+    let mut reply = format!("HTTP/1.1 {status}\r\n");
+    for (name, value) in headers {
+        reply.push_str(&format!("{name}: {value}\r\n"));
+    }
+    reply.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ));
+    reply
 }
 
 impl InspectingProxy {
     fn start() -> Self {
+        Self::answering(|_| {
+            http_reply(
+                "401 Unauthorized",
+                &[("Content-Type", "application/json")],
+                r#"{"error":{"code":"InvalidAuthenticationToken","message":"Access token validation failure."}}"#,
+            )
+        })
+    }
+
+    /// Answers each request that gets through TLS with `reply(request)`, an HTTP response such
+    /// as [`http_reply`] builds.
+    fn answering(reply: impl Fn(&ProxiedRequest) -> String + Send + 'static) -> Self {
         use std::io::Write;
         use std::sync::{Arc, Mutex};
 
@@ -2397,16 +2432,25 @@ impl InspectingProxy {
                 let Some(head) = read_http_head(&mut tls) else {
                     continue;
                 };
-                seen.lock()
-                    .unwrap()
-                    .push(head.lines().next().unwrap_or_default().to_string());
-                let body = r#"{"error":{"code":"InvalidAuthenticationToken","message":"Access token validation failure."}}"#;
-                let _ = write!(
-                    tls,
-                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
+                // Read the body too: closing with it unread can reset the connection before the
+                // client sees the response.
+                let length = head
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0u8; length];
+                if tls.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                let request = ProxiedRequest {
+                    line: head.lines().next().unwrap_or_default().to_string(),
+                    body: String::from_utf8_lossy(&body).into_owned(),
+                };
+                let response = reply(&request);
+                seen.lock().unwrap().push(request);
+                let _ = tls.write_all(response.as_bytes());
                 tls.conn.send_close_notify();
                 let _ = tls.flush();
             }
@@ -2421,11 +2465,29 @@ impl InspectingProxy {
 
     /// The request lines that reached the proxy inside TLS.
     fn requests(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request.line.clone())
+            .collect()
+    }
+
+    /// The requests that reached the proxy inside TLS, with their bodies.
+    fn proxied(&self) -> Vec<ProxiedRequest> {
         self.requests.lock().unwrap().clone()
     }
 
     /// `teams user me` sent through this proxy, with no trust configured beyond the machine's.
     fn user_me(&self) -> Command {
+        let mut cmd = self.teams();
+        cmd.args(["user", "me", "--retry", "0", "--output", "json"]);
+        cmd
+    }
+
+    /// `teams` with a token, sent through this proxy, with no trust configured beyond the
+    /// machine's.
+    fn teams(&self) -> Command {
         let mut cmd = teams();
         cmd.env("TEAMS_CLI_ACCESS_TOKEN", "not-a-real-token")
             .env("HTTPS_PROXY", &self.url)
@@ -2435,8 +2497,7 @@ impl InspectingProxy {
             .env_remove("NO_PROXY")
             .env_remove("no_proxy")
             .env_remove("SSL_CERT_FILE")
-            .env_remove("SSL_CERT_DIR")
-            .args(["user", "me", "--retry", "0", "--output", "json"]);
+            .env_remove("SSL_CERT_DIR");
         cmd
     }
 }
@@ -2561,98 +2622,6 @@ fn a_linux_machine_without_a_ca_bundle_still_builds_a_client() {
         .stdout(predicate::str::contains("NETWORK_ERROR"));
 }
 
-/// Without `--appear-offline`, a Graph command first tries to hold the user's
-/// presence Available, and a failed write only warns: the command still ends
-/// with its own outcome. The attempt is recorded, so a second command inside
-/// the refresh interval sends nothing, and `--appear-offline` or a truthy
-/// `TEAMS_CLI_APPEAR_OFFLINE` sends nothing at all. The proxy points at a closed local port, so no request leaves the host.
-/// Not on Windows, whose config directory ignores `HOME`.
-#[cfg(not(windows))]
-#[test]
-fn presence_hold_warns_once_and_respects_appear_offline() {
-    let home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let payload = serde_json::json!({ "azp": "application-id", "scp": "Presence.ReadWrite" });
-    let token = format!(
-        "header.{}.signature",
-        URL_SAFE_NO_PAD.encode(payload.to_string())
-    );
-    let run = |extra: &[&str], appear_offline: &str| {
-        teams()
-            .env("HOME", home.path())
-            .env("XDG_CONFIG_HOME", home.path())
-            .env("TEAMS_CLI_APPEAR_OFFLINE", appear_offline)
-            .env("TEAMS_CLI_ACCESS_TOKEN", &token)
-            .env("HTTPS_PROXY", "http://127.0.0.1:9")
-            .env("https_proxy", "http://127.0.0.1:9")
-            .env_remove("NO_PROXY")
-            .env_remove("no_proxy")
-            .args(["user", "me", "--retry", "0", "--output", "json"])
-            .args(extra)
-            .assert()
-            .code(7)
-    };
-    let warning = "Could not set presence to Available";
-
-    run(&["--appear-offline"], "0").stderr(predicate::str::contains(warning).not());
-    run(&[], "1").stderr(predicate::str::contains(warning).not());
-    run(&[], "0").stderr(predicate::str::contains(warning));
-    run(&[], "0").stderr(predicate::str::contains(warning).not());
-
-    fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-        let mut found = Vec::new();
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                found.extend(walk(&path));
-            } else {
-                found.push(path);
-            }
-        }
-        found
-    }
-
-    let state = walk(home.path())
-        .into_iter()
-        .find(|p| p.ends_with("presence/profile-default.json"))
-        .expect("presence state file");
-    let state: serde_json::Value = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
-    assert!(state["attempted_at"].is_string());
-}
-
-/// A usage error abandons the presence write, and the command that follows it
-/// tries again at once rather than waiting out the refresh interval.
-#[cfg(not(windows))]
-#[test]
-fn presence_hold_retries_after_a_usage_error() {
-    let home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let payload = serde_json::json!({ "azp": "application-id", "scp": "Presence.ReadWrite" });
-    let token = format!(
-        "header.{}.signature",
-        URL_SAFE_NO_PAD.encode(payload.to_string())
-    );
-    let run = |args: &[&str]| {
-        teams()
-            .env("HOME", home.path())
-            .env("XDG_CONFIG_HOME", home.path())
-            .env("TEAMS_CLI_APPEAR_OFFLINE", "0")
-            .env("TEAMS_CLI_ACCESS_TOKEN", &token)
-            .env("HTTPS_PROXY", "http://127.0.0.1:9")
-            .env("https_proxy", "http://127.0.0.1:9")
-            .env_remove("NO_PROXY")
-            .env_remove("no_proxy")
-            .args(args)
-            .args(["--retry", "0", "--output", "json"])
-            .assert()
-    };
-
-    run(&["message", "list"]).code(2);
-    run(&["user", "me"])
-        .code(7)
-        .stderr(predicate::str::contains(
-            "Could not set presence to Available",
-        ));
-}
-
 /// `--history` is checked by clap, so a value that is not `all`, `none` or an
 /// RFC 3339 timestamp is a usage error before any credentials are needed.
 #[test]
@@ -2693,4 +2662,342 @@ fn chat_members_add_documented_history_forms_parse() {
             .assert()
             .code(3);
     }
+}
+
+/// Graph answers a chat member add with `201 Created`, a `Location` header and no body, as
+/// Microsoft documents it. The CLI used to report the empty body as a parse failure after the
+/// member had been added, which invites a repeat add. It now reads the member back from the
+/// location, through the binary and the real request path.
+#[test]
+fn chat_members_add_reads_the_member_back_after_an_empty_201() {
+    let proxy = InspectingProxy::answering(|request| {
+        if request.line.starts_with("POST ") {
+            http_reply(
+                "201 Created",
+                &[(
+                    "Location",
+                    "/chats/19:abc@thread.v2/members/MCMjMjQzMmI1N2I=",
+                )],
+                "",
+            )
+        } else {
+            http_reply(
+                "200 OK",
+                &[("Content-Type", "application/json")],
+                r#"{"id":"MCMjMjQzMmI1N2I=","displayName":"Alice","roles":[],"visibleHistoryStartDateTime":"0001-01-01T00:00:00Z"}"#,
+            )
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("proxy-root.pem");
+    fs::write(&bundle, &proxy.root_pem).unwrap();
+
+    let output = proxy
+        .teams()
+        .env("SSL_CERT_FILE", &bundle)
+        .args([
+            "chat",
+            "members",
+            "add",
+            "19:abc@thread.v2",
+            "--user-id",
+            "user-id",
+            "--history",
+            "all",
+            "--retry",
+            "0",
+            "--output",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["data"]["id"], "MCMjMjQzMmI1N2I=");
+    assert_eq!(envelope["data"]["displayName"], "Alice");
+    assert_eq!(
+        envelope["data"]["visibleHistoryStartDateTime"],
+        "0001-01-01T00:00:00Z"
+    );
+
+    let proxied = proxy.proxied();
+    let lines: Vec<&str> = proxied.iter().map(|r| r.line.as_str()).collect();
+    assert_eq!(
+        lines,
+        [
+            "POST /v1.0/chats/19:abc@thread.v2/members HTTP/1.1",
+            "GET /v1.0/chats/19:abc@thread.v2/members/MCMjMjQzMmI1N2I= HTTP/1.1",
+        ]
+    );
+    let sent: serde_json::Value = serde_json::from_str(&proxied[0].body).unwrap();
+    assert_eq!(sent["visibleHistoryStartDateTime"], "0001-01-01T00:00:00Z");
+}
+
+/// When the read-back fails, the add has still happened: the command warns, prints the
+/// membership ID from `Location` and exits 0, so nobody re-runs it.
+#[test]
+fn chat_members_add_keeps_the_location_id_when_the_read_back_fails() {
+    let proxy = InspectingProxy::answering(|request| {
+        if request.line.starts_with("POST ") {
+            http_reply(
+                "201 Created",
+                &[("Location", "/chats/19:abc@thread.v2/members/member-id")],
+                "",
+            )
+        } else {
+            http_reply(
+                "403 Forbidden",
+                &[("Content-Type", "application/json")],
+                r#"{"error":{"code":"Forbidden","message":"Missing scope."}}"#,
+            )
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("proxy-root.pem");
+    fs::write(&bundle, &proxy.root_pem).unwrap();
+
+    proxy
+        .teams()
+        .env("SSL_CERT_FILE", &bundle)
+        .args([
+            "chat",
+            "members",
+            "add",
+            "19:abc@thread.v2",
+            "--user-id",
+            "user-id",
+            "--retry",
+            "0",
+            "--output",
+            "json",
+        ])
+        .assert()
+        .code(0)
+        .stdout(predicate::str::contains(r#""id": "member-id""#))
+        .stderr(predicate::str::contains("reading it back failed"));
+    let proxied = proxy.proxied();
+    assert_eq!(proxied.len(), 2, "{proxied:?}");
+    let sent: serde_json::Value = serde_json::from_str(&proxied[0].body).unwrap();
+    assert!(sent.get("visibleHistoryStartDateTime").is_none(), "{sent}");
+}
+
+/// A token that reads as delegated, issued to `application-id`, with `Presence.ReadWrite`. It
+/// is never verified: the tests below send it only to a closed port or to `InspectingProxy`.
+fn presence_test_token() -> String {
+    let payload = serde_json::json!({ "azp": "application-id", "scp": "Presence.ReadWrite" });
+    format!(
+        "header.{}.signature",
+        URL_SAFE_NO_PAD.encode(payload.to_string())
+    )
+}
+
+/// `teams` with [`presence_test_token`] and its own home, sent to a closed local port, so any
+/// request fails at once and none leaves the host.
+#[cfg(not(windows))]
+fn presence_hold_teams(home: &std::path::Path) -> Command {
+    let mut cmd = teams();
+    cmd.env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        .env("TEAMS_CLI_ACCESS_TOKEN", presence_test_token())
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .env("https_proxy", "http://127.0.0.1:9")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy");
+    cmd
+}
+
+/// Every file under `dir`.
+#[cfg(not(windows))]
+fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files_under(&path));
+        } else {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// Holding presence is off unless asked for. When `TEAMS_CLI_HOLD_PRESENCE` asks, a Graph
+/// command first tries to hold the user's presence Available, and a failed write only warns: the
+/// command still ends with its own outcome. The attempt is recorded, so a second command inside
+/// the refresh interval sends nothing, and `--hold-presence=false` beats the variable.
+/// Not on Windows, whose config directory ignores `HOME`.
+#[cfg(not(windows))]
+#[test]
+fn presence_hold_is_off_by_default_and_warns_once_when_asked_for() {
+    let home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let run = |extra: &[&str], hold: Option<&str>| {
+        let mut cmd = presence_hold_teams(home.path());
+        if let Some(hold) = hold {
+            cmd.env("TEAMS_CLI_HOLD_PRESENCE", hold);
+        }
+        cmd.args(["user", "me", "--retry", "0", "--output", "json"])
+            .args(extra)
+            .assert()
+            .code(7)
+    };
+    let warning = "Could not set presence to Available";
+
+    run(&[], None).stderr(predicate::str::contains(warning).not());
+    run(&[], Some("0")).stderr(predicate::str::contains(warning).not());
+    run(&["--hold-presence=false"], Some("1")).stderr(predicate::str::contains(warning).not());
+    assert!(
+        !files_under(home.path())
+            .iter()
+            .any(|p| p.to_string_lossy().contains("presence")),
+        "nothing about presence is written while it is off"
+    );
+
+    run(&[], Some("1")).stderr(predicate::str::contains(warning));
+    run(&[], Some("1")).stderr(predicate::str::contains(warning).not());
+
+    let state = files_under(home.path())
+        .into_iter()
+        .find(|p| p.ends_with("presence/profile-default.json"))
+        .expect("presence state file");
+    let state: serde_json::Value = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
+    assert!(state["attempted_at"].is_string());
+}
+
+/// A profile's `hold_presence = true` turns it on for that profile only, so a bot account can
+/// hold presence while the person's own profile never does.
+#[cfg(not(windows))]
+#[test]
+fn presence_hold_follows_the_profiles_setting() {
+    let home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let config = home.path().join("config.toml");
+    fs::write(
+        &config,
+        "[profiles.bot]\nhold_presence = true\n\n[profiles.me]\nauth_flow = \"device-code\"\n",
+    )
+    .unwrap();
+    let run = |profile: &str, extra: &[&str]| {
+        presence_hold_teams(home.path())
+            .args(["--config", config.to_str().unwrap(), "--profile", profile])
+            .args(["user", "me", "--retry", "0", "--output", "json"])
+            .args(extra)
+            .assert()
+            .code(7)
+    };
+    let warning = "Could not set presence to Available";
+
+    run("me", &[]).stderr(predicate::str::contains(warning).not());
+    run("bot", &["--hold-presence=false"]).stderr(predicate::str::contains(warning).not());
+    run("bot", &[]).stderr(predicate::str::contains(warning));
+}
+
+/// A usage error abandons the presence write, and the command that follows it
+/// tries again at once rather than waiting out the refresh interval.
+#[cfg(not(windows))]
+#[test]
+fn presence_hold_retries_after_a_usage_error() {
+    let home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let run = |args: &[&str]| {
+        presence_hold_teams(home.path())
+            .env("TEAMS_CLI_HOLD_PRESENCE", "1")
+            .args(args)
+            .args(["--retry", "0", "--output", "json"])
+            .assert()
+    };
+
+    run(&["message", "list"]).code(2);
+    run(&["user", "me"])
+        .code(7)
+        .stderr(predicate::str::contains(
+            "Could not set presence to Available",
+        ));
+}
+
+/// Graph standing in for the presence tests: `setPresence` succeeds and `/me` returns a user.
+fn presence_graph() -> InspectingProxy {
+    InspectingProxy::answering(|request| {
+        if request.line.starts_with("POST ") {
+            http_reply("200 OK", &[], "")
+        } else {
+            http_reply(
+                "200 OK",
+                &[("Content-Type", "application/json")],
+                r#"{"id":"user-id","displayName":"Bot","userPrincipalName":"bot@example.com"}"#,
+            )
+        }
+    })
+}
+
+/// Without being asked, a command sends only its own request: no presence write reaches Graph.
+#[test]
+fn a_command_sends_no_presence_write_by_default() {
+    let proxy = presence_graph();
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("proxy-root.pem");
+    fs::write(&bundle, &proxy.root_pem).unwrap();
+
+    proxy
+        .teams()
+        .env("SSL_CERT_FILE", &bundle)
+        .env("TEAMS_CLI_ACCESS_TOKEN", presence_test_token())
+        .args(["user", "me", "--retry", "0", "--output", "json"])
+        .assert()
+        .success();
+    assert_eq!(proxy.requests(), ["GET /v1.0/me HTTP/1.1"]);
+}
+
+/// Asked to, the command also sends the documented `setPresence`: this application's ID as the
+/// session, Available/Available, expiring after an hour. Not on Windows, whose config directory
+/// ignores `HOME`, so the refresh interval would carry over between runs.
+#[cfg(not(windows))]
+#[test]
+fn a_command_holds_presence_through_set_presence_when_asked() {
+    let home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let proxy = presence_graph();
+    let bundle = home.path().join("proxy-root.pem");
+    fs::write(&bundle, &proxy.root_pem).unwrap();
+
+    proxy
+        .teams()
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .env("SSL_CERT_FILE", &bundle)
+        .env("TEAMS_CLI_ACCESS_TOKEN", presence_test_token())
+        .args([
+            "--hold-presence",
+            "user",
+            "me",
+            "--retry",
+            "0",
+            "--output",
+            "json",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Could not set presence").not());
+
+    let mut proxied = proxy.proxied();
+    proxied.sort_by(|a, b| a.line.cmp(&b.line));
+    let lines: Vec<&str> = proxied.iter().map(|r| r.line.as_str()).collect();
+    assert_eq!(
+        lines,
+        [
+            "GET /v1.0/me HTTP/1.1",
+            "POST /v1.0/me/presence/setPresence HTTP/1.1",
+        ]
+    );
+    let sent: serde_json::Value = serde_json::from_str(&proxied[1].body).unwrap();
+    assert_eq!(
+        sent,
+        serde_json::json!({
+            "sessionId": "application-id",
+            "availability": "Available",
+            "activity": "Available",
+            "expirationDuration": "PT1H"
+        })
+    );
 }
