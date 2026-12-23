@@ -1,4 +1,4 @@
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
 
 use crate::config::DEFAULT_DELEGATED_SCOPES;
 use crate::error::{Result, TeamsError};
@@ -83,6 +83,10 @@ pub(crate) async fn list_events_at(
 }
 
 /// Every event between `from` and `to`, in UTC, for the free and busy arithmetic.
+///
+/// Graph matches an all-day event against its UTC days, but it covers those days in the reader's
+/// zone, up to 14 hours away. The request therefore spans a day more at each end, and the result
+/// can hold events outside the range, which [`crate::cli::calendar_slots::busy`] leaves out.
 pub async fn list_all_events(
     client: &GraphClient,
     from: DateTime<Utc>,
@@ -101,6 +105,7 @@ pub(crate) async fn list_all_events_at(
         page_size: SWEEP_PAGE_SIZE,
         all_pages: true,
     };
+    let (from, to) = (from - Duration::days(1), to + Duration::days(1));
     Ok(list_events_at(client, url, from, to, "UTC", &sweep)
         .await?
         .items)
@@ -385,6 +390,43 @@ mod tests {
                 (utc("2026-12-22T15:00:00Z"), to),
             ]
         );
+    }
+
+    /// Graph picks all-day events by UTC day, so on the evening of 22 December in New York, which
+    /// is already the 23rd in UTC, it leaves out leave on the 22nd unless asked for a wider range.
+    #[tokio::test]
+    async fn the_sweep_finds_an_all_day_event_whose_utc_day_misses_the_range() {
+        let server = MockServer::start().await;
+        let mut leave = graph_event("leave", "2026-12-22T00:00:00", "2026-12-23T00:00:00");
+        leave["isAllDay"] = true.into();
+        leave["showAs"] = "oof".into();
+        Mock::given(method("GET"))
+            .and(path("/me/calendarView"))
+            .and(query_param("startDateTime", "2026-12-22T01:00:00Z"))
+            .and(query_param("endDateTime", "2026-12-24T03:00:00Z"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "value": [leave] })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (from, to) = (utc("2026-12-23T01:00:00Z"), utc("2026-12-23T03:00:00Z"));
+        let events = list_all_events_at(
+            &test_client(),
+            &endpoints::my_calendar_view_at(&server.uri()),
+            from,
+            to,
+        )
+        .await
+        .unwrap();
+
+        let tz = chrono_tz::America::New_York;
+        let busy = crate::cli::calendar_slots::busy(&events, from, to, tz, false);
+        assert_eq!(busy.len(), 1);
+        assert_eq!((busy[0].start, busy[0].end), (from, to));
+        let gaps = crate::cli::calendar_slots::free(&busy, from, to, chrono::Duration::minutes(1));
+        assert!(gaps.is_empty(), "{gaps:?}");
     }
 
     /// Event IDs are base64 with `/`, `+` and `=`; unencoded, a `/` would name another resource.
