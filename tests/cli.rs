@@ -3292,3 +3292,134 @@ fn calendar_get_rejects_an_id_that_names_no_event_before_auth() {
             .stdout(predicate::str::contains("INVALID_INPUT"));
     }
 }
+
+/// Runs `teams calendar ...` against a Graph that answers every request with `status` and `body`,
+/// and returns what it printed and the request lines Graph saw.
+fn calendar_against_graph(
+    status: &'static str,
+    body: serde_json::Value,
+    args: &[&str],
+) -> (std::process::Output, Vec<String>) {
+    let proxy = InspectingProxy::answering(move |_| {
+        http_reply(
+            status,
+            &[("Content-Type", "application/json")],
+            &body.to_string(),
+        )
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("proxy-root.pem");
+    fs::write(&bundle, &proxy.root_pem).unwrap();
+    let output = proxy
+        .teams()
+        .env("SSL_CERT_FILE", &bundle)
+        .arg("calendar")
+        .args(args)
+        .args(["--retry", "0"])
+        .output()
+        .unwrap();
+    let lines = proxy.proxied().into_iter().map(|r| r.line).collect();
+    (output, lines)
+}
+
+/// Leave on 22 December, a meeting at 23:00 UTC the evening before, and one a day later.
+fn leave_and_meetings() -> serde_json::Value {
+    let event = |id: &str, start: &str, end: &str, all_day: bool| {
+        serde_json::json!({
+            "id": id,
+            "subject": id,
+            "start": { "dateTime": format!("{start}.0000000"), "timeZone": "UTC" },
+            "end": { "dateTime": format!("{end}.0000000"), "timeZone": "UTC" },
+            "isAllDay": all_day,
+            "showAs": "busy",
+            "isOrganizer": true,
+        })
+    };
+    serde_json::json!({ "value": [
+        event("Early", "2026-12-21T23:00:00", "2026-12-21T23:30:00", false),
+        event("Leave", "2026-12-22T00:00:00", "2026-12-23T00:00:00", true),
+        event("Later", "2026-12-23T12:00:00", "2026-12-23T13:00:00", false),
+    ]})
+}
+
+/// Graph keeps all-day events on UTC days. On the evening of the 22nd in New York, already the
+/// 23rd in UTC, every command has to ask from the 22nd to be told of leave that day.
+#[test]
+fn calendar_commands_see_all_day_leave_after_midnight_utc() {
+    let range = [
+        "--from",
+        "2026-12-22T20:00",
+        "--to",
+        "2026-12-22T22:00",
+        "--tz",
+        "America/New_York",
+        "--output",
+        "json",
+    ];
+    for command in [&["list"][..], &["busy"], &["free", "--duration", "30"]] {
+        let args = [command, &range[..]].concat();
+        let (output, lines) = calendar_against_graph("200 OK", leave_and_meetings(), &args);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].contains("startDateTime=2026-12-22T23%3A59%3A59Z"),
+            "{lines:?}"
+        );
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let data = envelope["data"].as_array().unwrap();
+        match command[0] {
+            "list" => {
+                assert_eq!(data.len(), 1, "{data:?}");
+                assert_eq!(data[0]["subject"], "Leave");
+                assert_eq!(data[0]["start"]["dateTime"], "2026-12-22T00:00:00.0000000");
+                assert_eq!(data[0]["start"]["timeZone"], "America/New_York");
+            }
+            "busy" => assert_eq!(data[0]["durationMinutes"], 120),
+            _ => assert!(data.is_empty(), "{data:?}"),
+        }
+    }
+}
+
+/// Graph sorts by UTC, where the 08:00 meeting in Tokyo comes before the all-day event.
+#[test]
+fn calendar_list_orders_and_prints_events_in_the_readers_zone() {
+    let args = |format| {
+        [
+            "list",
+            "--from",
+            "2026-12-22",
+            "--tz",
+            "Asia/Tokyo",
+            "--output",
+            format,
+        ]
+    };
+    let (output, _) = calendar_against_graph("200 OK", leave_and_meetings(), &args("human"));
+    let table = String::from_utf8(output.stdout).unwrap();
+    let leave = table.find("Leave").expect(&table);
+    let early = table.find("2026-12-22 08:00 +09:00").expect(&table);
+    assert!(leave < early, "{table}");
+    assert!(!table.contains("Later"), "{table}");
+
+    let (output, _) = calendar_against_graph("200 OK", leave_and_meetings(), &args("json"));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["data"][0]["subject"], "Leave");
+    assert_eq!(
+        envelope["data"][1]["start"],
+        serde_json::json!({ "dateTime": "2026-12-22T08:00:00.0000000", "timeZone": "Asia/Tokyo" })
+    );
+}
+
+/// A login would not help while `TEAMS_CLI_ACCESS_TOKEN` is set: that token is used first.
+#[test]
+fn calendar_403_with_a_token_from_the_environment_says_to_replace_it() {
+    let body = serde_json::json!({ "error": { "code": "ErrorAccessDenied", "message": "No." } });
+    let args = ["list", "--tz", "UTC", "--output", "json"];
+    let (output, _) = calendar_against_graph("403 Forbidden", body, &args);
+    assert_eq!(output.status.code(), Some(4));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("TEAMS_CLI_ACCESS_TOKEN is used ahead"),
+        "{text}"
+    );
+}

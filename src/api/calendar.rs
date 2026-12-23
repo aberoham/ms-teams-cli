@@ -1,4 +1,4 @@
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 
 use crate::config::{ensure_offline_access, DEFAULT_DELEGATED_SCOPES};
 use crate::error::{Result, TeamsError};
@@ -34,35 +34,19 @@ const READS_CALENDAR: &[&str] = &[
     "Calendars.ReadWrite.Shared",
 ];
 
-/// The form `startDateTime` and `endDateTime` take.
-fn graph_instant(at: Timestamp) -> String {
-    at.to_string()
-}
-
-/// `Prefer: outlook.timezone="..."`: the zone Graph gives `start` and `end` in. Without it they
-/// are UTC.
-fn prefer_time_zone(time_zone: &str) -> String {
-    format!("outlook.timezone=\"{time_zone}\"")
-}
-
 /// Events between `from` and `to`, by start time, with recurring series expanded into their
-/// occurrences. Times come back in `time_zone`.
+/// occurrences. Times are in UTC, which unlike a wall-clock time in another zone always names one
+/// instant.
+///
+/// Graph matches an all-day event against its UTC days, not the reader's: pass the range that
+/// [`crate::cli::calendar_slots::fetch_range`] gives.
 pub async fn list_events(
     client: &GraphClient,
     from: Timestamp,
     to: Timestamp,
-    time_zone: &str,
     pagination: &PaginationOpts,
 ) -> Result<Page<Event>> {
-    list_events_at(
-        client,
-        &endpoints::my_calendar_view(),
-        from,
-        to,
-        time_zone,
-        pagination,
-    )
-    .await
+    list_events_at(client, &endpoints::my_calendar_view(), from, to, pagination).await
 }
 
 pub(crate) async fn list_events_at(
@@ -70,13 +54,11 @@ pub(crate) async fn list_events_at(
     url: &str,
     from: Timestamp,
     to: Timestamp,
-    time_zone: &str,
     pagination: &PaginationOpts,
 ) -> Result<Page<Event>> {
-    let (from, to) = (graph_instant(from), graph_instant(to));
-    let prefer = prefer_time_zone(time_zone);
+    let (from, to) = (from.to_string(), to.to_string());
     client
-        .get_paged_with_headers(
+        .get_paged(
             url,
             &[
                 ("startDateTime", from.as_str()),
@@ -84,18 +66,13 @@ pub(crate) async fn list_events_at(
                 ("$select", LIST_SELECT),
                 ("$orderby", "start/dateTime"),
             ],
-            &[("Prefer", prefer.as_str())],
             pagination,
         )
         .await
         .map_err(|err| with_calendar_scope_hint(client, err))
 }
 
-/// Every event between `from` and `to`, in UTC, for the free and busy arithmetic.
-///
-/// Graph matches an all-day event against its UTC days, but it covers those days in the reader's
-/// zone, up to 14 hours away. The request therefore spans a day more at each end, and the result
-/// can hold events outside the range, which [`crate::cli::calendar_slots::busy`] leaves out.
+/// Every event between `from` and `to`, for the free and busy arithmetic.
 pub async fn list_all_events(
     client: &GraphClient,
     from: Timestamp,
@@ -114,30 +91,17 @@ pub(crate) async fn list_all_events_at(
         page_size: SWEEP_PAGE_SIZE,
         all_pages: true,
     };
-    let day = SignedDuration::from_hours(24);
-    let (from, to) = (from - day, to + day);
-    Ok(list_events_at(client, url, from, to, "UTC", &sweep)
-        .await?
-        .items)
+    Ok(list_events_at(client, url, from, to, &sweep).await?.items)
 }
 
-/// One event, with its attendees. Times come back in `time_zone`.
-pub async fn get_event(client: &GraphClient, event_id: &str, time_zone: &str) -> Result<Event> {
-    get_event_at(client, &endpoints::my_event(event_id), time_zone).await
+/// One event, with its attendees. Times are in UTC.
+pub async fn get_event(client: &GraphClient, event_id: &str) -> Result<Event> {
+    get_event_at(client, &endpoints::my_event(event_id)).await
 }
 
-pub(crate) async fn get_event_at(
-    client: &GraphClient,
-    url: &str,
-    time_zone: &str,
-) -> Result<Event> {
-    let prefer = prefer_time_zone(time_zone);
+pub(crate) async fn get_event_at(client: &GraphClient, url: &str) -> Result<Event> {
     client
-        .get_with_headers(
-            url,
-            &[("$select", GET_SELECT)],
-            &[("Prefer", prefer.as_str())],
-        )
+        .get(url, &[("$select", GET_SELECT)])
         .await
         .map_err(|err| with_calendar_scope_hint(client, err))
 }
@@ -154,6 +118,8 @@ fn with_calendar_scope_hint(client: &GraphClient, err: TeamsError) -> TeamsError
     let granted = claims
         .as_ref()
         .and_then(|claims| claims.scp.as_deref())
+        // A token the CLI cannot read still came with a list of what it was granted.
+        .or(client.token.scope.as_deref())
         .unwrap_or_default()
         .trim();
     if granted
@@ -174,12 +140,21 @@ fn with_calendar_scope_hint(client: &GraphClient, err: TeamsError) -> TeamsError
         } else {
             ensure_offline_access(granted)
         };
-        format!(
-            "it is not in the default login scopes, so sign in again and ask for it: \
-             `teams --profile {} auth login --scopes \"{scopes} {CALENDAR_SCOPE}\"` (add \
+        let login = format!(
+            "`teams --profile {} auth login --scopes \"{scopes} {CALENDAR_SCOPE}\"` (add \
              `--device-code` on a machine with no browser)",
             client.token.profile
-        )
+        );
+        if std::env::var_os("TEAMS_CLI_ACCESS_TOKEN").is_some() {
+            format!(
+                "the token in TEAMS_CLI_ACCESS_TOKEN is used ahead of any login, so replace it \
+                 with one that has the permission, or unset it and run {login}"
+            )
+        } else {
+            format!(
+                "it is not in the default login scopes, so sign in again and ask for it: {login}"
+            )
+        }
     };
     // The client's own hint for a 403 is general; this one replaces it.
     let message = message
@@ -260,7 +235,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_asks_calendar_view_for_the_range_in_the_time_zone() {
+    async fn list_asks_calendar_view_for_the_range() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/me/calendarView"))
@@ -269,7 +244,6 @@ mod tests {
             .and(query_param("$orderby", "start/dateTime"))
             .and(query_param("$select", LIST_SELECT))
             .and(query_param("$top", "25"))
-            .and(header("Prefer", "outlook.timezone=\"Europe/London\""))
             .and(header("Authorization", "Bearer test-token"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "value": [graph_event("standup", "2026-12-22T09:00:00", "2026-12-22T09:15:00")],
@@ -285,7 +259,6 @@ mod tests {
             &endpoints::my_calendar_view_at(&server.uri()),
             from,
             to,
-            "Europe/London",
             &one_page(25),
         )
         .await
@@ -298,79 +271,14 @@ mod tests {
         assert!(page.next_link.unwrap().contains("$skip=25"));
     }
 
-    /// Graph does not repeat the `Prefer` header's effect on a next link, so a second page asked
-    /// for without it would come back in UTC beside a first page in the requested zone.
+    /// `free` and `busy` must see the whole range whatever `--page-size` is.
     #[tokio::test]
-    async fn all_pages_follows_next_links_and_sends_the_time_zone_with_each() {
-        let server = MockServer::start().await;
-        let prefer = "outlook.timezone=\"Europe/London\"";
-        Mock::given(method("GET"))
-            .and(path("/me/calendarView"))
-            .and(query_param("$top", "2"))
-            .and(query_param_is_missing("$skip"))
-            .and(header("Prefer", prefer))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "value": [
-                    graph_event("a", "2026-12-22T09:00:00", "2026-12-22T10:00:00"),
-                    graph_event("b", "2026-12-22T10:00:00", "2026-12-22T11:00:00"),
-                ],
-                "@odata.nextLink": format!("{}/me/calendarView?$top=2&$skip=2", server.uri())
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/me/calendarView"))
-            .and(query_param("$skip", "2"))
-            .and(header("Prefer", prefer))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "value": [graph_event("c", "2026-12-22T11:00:00", "2026-12-22T12:00:00")],
-                "@odata.nextLink": format!("{}/me/calendarView?$top=2&$skip=4", server.uri())
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/me/calendarView"))
-            .and(query_param("$skip", "4"))
-            .and(header("Prefer", prefer))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "value": [] })),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let (from, to) = range();
-        let page = list_events_at(
-            &test_client(),
-            &endpoints::my_calendar_view_at(&server.uri()),
-            from,
-            to,
-            "Europe/London",
-            &PaginationOpts {
-                page_size: 2,
-                all_pages: true,
-            },
-        )
-        .await
-        .unwrap();
-
-        let ids: Vec<_> = page.items.iter().filter_map(|e| e.id.as_deref()).collect();
-        assert_eq!(ids, ["a", "b", "c"]);
-        assert!(page.next_link.is_none());
-    }
-
-    /// `free` and `busy` must see the whole range whatever `--page-size` is, and in UTC, so that
-    /// the arithmetic does not depend on a zone's clock changes.
-    #[tokio::test]
-    async fn the_sweep_for_free_and_busy_reads_every_page_in_utc() {
+    async fn the_sweep_for_free_and_busy_reads_every_page() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/me/calendarView"))
             .and(query_param("$top", "200"))
             .and(query_param_is_missing("$skip"))
-            .and(header("Prefer", "outlook.timezone=\"UTC\""))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "value": [graph_event("a", "2026-12-22T10:00:00", "2026-12-22T11:00:00")],
                 "@odata.nextLink": format!("{}/me/calendarView?$skip=200", server.uri())
@@ -381,7 +289,6 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/me/calendarView"))
             .and(query_param("$skip", "200"))
-            .and(header("Prefer", "outlook.timezone=\"UTC\""))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "value": [graph_event("b", "2026-12-22T14:00:00", "2026-12-22T15:00:00")]
             })))
@@ -404,7 +311,8 @@ mod tests {
         // The same events through the arithmetic `calendar free` runs.
         let tz = &jiff::tz::TimeZone::UTC;
         let busy = crate::cli::calendar_slots::busy(&events, from, to, tz, false).unwrap();
-        let gaps = crate::cli::calendar_slots::free(&busy, from, to, SignedDuration::from_mins(60));
+        let gaps =
+            crate::cli::calendar_slots::free(&busy, from, to, jiff::SignedDuration::from_mins(60));
         assert_eq!(
             gaps,
             [
@@ -415,43 +323,6 @@ mod tests {
         );
     }
 
-    /// Graph picks all-day events by UTC day, so on the evening of 22 December in New York, which
-    /// is already the 23rd in UTC, it leaves out leave on the 22nd unless asked for a wider range.
-    #[tokio::test]
-    async fn the_sweep_finds_an_all_day_event_whose_utc_day_misses_the_range() {
-        let server = MockServer::start().await;
-        let mut leave = graph_event("leave", "2026-12-22T00:00:00", "2026-12-23T00:00:00");
-        leave["isAllDay"] = true.into();
-        leave["showAs"] = "oof".into();
-        Mock::given(method("GET"))
-            .and(path("/me/calendarView"))
-            .and(query_param("startDateTime", "2026-12-22T01:00:00Z"))
-            .and(query_param("endDateTime", "2026-12-24T03:00:00Z"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "value": [leave] })),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let (from, to) = (utc("2026-12-23T01:00:00Z"), utc("2026-12-23T03:00:00Z"));
-        let events = list_all_events_at(
-            &test_client(),
-            &endpoints::my_calendar_view_at(&server.uri()),
-            from,
-            to,
-        )
-        .await
-        .unwrap();
-
-        let tz = &jiff::tz::TimeZone::get("America/New_York").unwrap();
-        let busy = crate::cli::calendar_slots::busy(&events, from, to, tz, false).unwrap();
-        assert_eq!(busy.len(), 1);
-        assert_eq!((busy[0].start, busy[0].end), (from, to));
-        let gaps = crate::cli::calendar_slots::free(&busy, from, to, SignedDuration::from_mins(1));
-        assert!(gaps.is_empty(), "{gaps:?}");
-    }
-
     /// Event IDs are base64 with `/`, `+` and `=`; unencoded, a `/` would name another resource.
     #[tokio::test]
     async fn get_reads_one_event_with_attendees() {
@@ -459,7 +330,6 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/me/events/AAMk%2Fab%2Bc%3D"))
             .and(query_param("$select", GET_SELECT))
-            .and(header("Prefer", "outlook.timezone=\"Europe/London\""))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": "AAMk/ab+c=",
                 "subject": "Release review",
@@ -486,7 +356,6 @@ mod tests {
         let event = get_event_at(
             &test_client(),
             &endpoints::my_event_at(&server.uri(), "AAMk/ab+c="),
-            "Europe/London",
         )
         .await
         .unwrap();
@@ -519,7 +388,6 @@ mod tests {
             &endpoints::my_calendar_view_at(&server.uri()),
             from,
             to,
-            "UTC",
             &one_page(50),
         )
         .await
@@ -573,23 +441,41 @@ mod tests {
     /// `$select` would otherwise go unnoticed.
     #[test]
     fn the_requests_ask_for_the_fields_the_commands_read() {
+        let listed = [
+            "id",
+            "subject",
+            "start",
+            "end",
+            "isAllDay",
+            "showAs",
+            "responseStatus",
+            "isCancelled",
+            "isOrganizer",
+            "isOnlineMeeting",
+            "onlineMeeting",
+            "organizer",
+            "location",
+        ];
         for select in [LIST_SELECT, GET_SELECT] {
-            let fields: Vec<&str> = select.split(',').collect();
-            for field in [
-                "id",
-                "subject",
-                "start",
-                "end",
-                "isAllDay",
-                "showAs",
-                "responseStatus",
-                "isCancelled",
-                "isOrganizer",
-            ] {
-                assert!(fields.contains(&field), "{field} is not in {select}");
+            for field in listed {
+                assert!(select.split(',').any(|f| f == field), "{field}: {select}");
             }
         }
-        assert!(GET_SELECT.split(',').any(|field| field == "attendees"));
+        for field in ["attendees", "bodyPreview"] {
+            assert!(GET_SELECT.split(',').any(|f| f == field), "{field}");
+        }
+    }
+
+    #[test]
+    fn the_login_hint_keeps_the_scopes_recorded_with_an_unreadable_token() {
+        let mut client = client_with_token("opaque-token");
+        client.token.scope = Some("User.Read Files.Read.All".into());
+        let err = with_calendar_scope_hint(&client, TeamsError::PermissionDenied("no".into()));
+        assert!(
+            err.to_string()
+                .contains("\"User.Read Files.Read.All offline_access Calendars.Read\""),
+            "{err}"
+        );
     }
 
     /// A token the CLI cannot read (opaque, or from `TEAMS_CLI_ACCESS_TOKEN`) most likely lacks
@@ -652,7 +538,6 @@ mod tests {
         let err = get_event_at(
             &test_client(),
             &endpoints::my_event_at(&server.uri(), "missing"),
-            "UTC",
         )
         .await
         .unwrap_err();

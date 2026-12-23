@@ -12,25 +12,28 @@ use jiff::{
 use crate::error::{Result, TeamsError};
 use crate::models::calendar::{BusyEvent, BusyInterval, DateTimeTimeZone, Event, FreeSlot};
 
-/// The zone for `--tz`: the name given, else the system's, else UTC. Graph is told the zone by
-/// name, so a system zone without one is no use here.
+/// The zone for `--tz`: the name given, else the system's, else UTC. Output names the
+/// zone, so a system zone without a name is no use here.
 pub fn resolve_tz(arg: Option<&str>) -> Result<TimeZone> {
     match arg {
         Some(name) => parse_tz(name),
         None => Ok(TimeZone::system()
             .iana_name()
-            .filter(|name| *name != "Etc/Unknown")
-            .and_then(|name| TimeZone::get(name).ok())
+            .and_then(|name| parse_tz(name).ok())
             .unwrap_or(TimeZone::UTC)),
     }
 }
 
 pub fn parse_tz(name: &str) -> Result<TimeZone> {
-    TimeZone::get(name.trim()).map_err(|_| {
-        TeamsError::InvalidInput(format!(
-            "`{name}` is not an IANA time zone name; use one such as Europe/London or UTC"
-        ))
-    })
+    TimeZone::get(name.trim())
+        .ok()
+        // `Etc/Unknown` is a zone with no name and no rules.
+        .filter(|tz| tz.iana_name().is_some())
+        .ok_or_else(|| {
+            TeamsError::InvalidInput(format!(
+                "`{name}` is not an IANA time zone name; use one such as Europe/London or UTC"
+            ))
+        })
 }
 
 /// The name [`resolve_tz`] found the zone by.
@@ -50,8 +53,7 @@ fn local_instant(local: DateTime, tz: &TimeZone) -> Option<Timestamp> {
 
 /// Start of `date` in `tz`. Where the clocks skip midnight, the day starts when they resume.
 fn start_of_day(date: Date, tz: &TimeZone) -> Option<Timestamp> {
-    let midnight = tz.to_ambiguous_zoned_datetime(date.to_datetime(Time::midnight()));
-    Some(midnight.compatible().ok()?.timestamp())
+    Some(date.to_zoned_datetime(tz.clone()).ok()?.timestamp())
 }
 
 /// Refuse a year Graph cannot take. Its times run from year 1 to 9999; a year less at each end
@@ -134,6 +136,52 @@ pub fn resolve_range(
         )));
     }
     Ok((from, to))
+}
+
+/// The range to ask Graph for so that it returns every event between `from` and `to`.
+///
+/// Graph keeps an all-day event on its UTC days, but it covers those days wherever the reader is.
+/// On the evening of the 22nd in New York, already the 23rd in UTC, Graph would leave out leave
+/// on the 22nd. The range therefore reaches into the UTC day of each end's local date. That can
+/// bring in events outside `from` and `to`; [`overlaps`] tells them apart.
+pub fn fetch_range(from: Timestamp, to: Timestamp, tz: &TimeZone) -> (Timestamp, Timestamp) {
+    let second = SignedDuration::from_secs(1);
+    let utc_day = |date: Date| start_of_day(date, &TimeZone::UTC);
+    let first_day_ends = tz
+        .to_datetime(from)
+        .date()
+        .tomorrow()
+        .ok()
+        .and_then(utc_day);
+    let last_day_starts = utc_day(tz.to_datetime(to).date());
+    (
+        first_day_ends.map_or(from, |end| from.min(end - second)),
+        last_day_starts.map_or(to, |start| to.max(start + second)),
+    )
+}
+
+/// Whether an event from `start` to `end` takes place between `from` and `to`. One that only
+/// touches the range does not; one with no length does if it falls inside.
+pub fn overlaps(start: Timestamp, end: Timestamp, from: Timestamp, to: Timestamp) -> bool {
+    start < to && (end > from || (start == end && start == from))
+}
+
+/// Rewrite an event's times, which Graph gave in UTC, as wall-clock times in `tz`. An all-day
+/// event keeps its dates. A time that cannot be read is left as it came.
+pub fn localize(event: &mut Event, tz: &TimeZone) {
+    let all_day = event.all_day();
+    for time in [&mut event.start, &mut event.end].into_iter().flatten() {
+        if !all_day {
+            let Some(at) = event_instant(time, false, tz) else {
+                continue;
+            };
+            time.date_time = tz
+                .to_datetime(at)
+                .strftime("%Y-%m-%dT%H:%M:%S%.7f")
+                .to_string();
+        }
+        time.time_zone = Some(tz_name(tz).to_string());
+    }
 }
 
 /// RFC 3339 with the offset `tz` has at that instant.
@@ -232,9 +280,8 @@ pub fn busy<'a>(
             continue;
         }
         let (start, end) = event_span(event, tz).ok_or_else(|| unplaced(event))?;
-        // Graph's calendarView returns an event that only touches the range; it takes no time
-        // inside it. A zero-length event takes none anywhere.
-        if start < end && start < to && end > from {
+        // A zero-length event takes no time anywhere.
+        if start < end && overlaps(start, end, from, to) {
             spans.push((event, start, end));
         }
     }
@@ -690,11 +737,18 @@ mod tests {
             .is_empty());
     }
 
-    /// British Columbia stayed on UTC-7 from November 2026, which older zone data does not know.
+    /// British Columbia stayed on UTC-7 from November 2026. The machine running the tests may not
+    /// know that yet, so this reads the bundled zone data.
     #[test]
     fn vancouver_keeps_daylight_time_in_the_winter_of_2026() {
         assert_eq!(
-            parse_instant("2026-12-22T09:00", &zone("America/Vancouver")).unwrap(),
+            parse_instant(
+                "2026-12-22T09:00",
+                &jiff::tz::TimeZoneDatabase::bundled()
+                    .get("America/Vancouver")
+                    .unwrap()
+            )
+            .unwrap(),
             utc("2026-12-22T16:00:00Z")
         );
     }
@@ -711,6 +765,44 @@ mod tests {
         let (from, to) =
             resolve_range(Some(from), None, &apia, utc("2026-07-01T00:00:00Z")).unwrap();
         assert_eq!(to.duration_since(from), SignedDuration::from_hours(4));
+    }
+
+    /// The range Graph is asked for has to touch the UTC day of the local date at each end.
+    #[test]
+    fn the_fetch_range_reaches_the_utc_day_of_each_local_date() {
+        // 20:00 to 22:00 on the 22nd in New York.
+        let (from, to) = (utc("2026-12-23T01:00:00Z"), utc("2026-12-23T03:00:00Z"));
+        assert_eq!(
+            fetch_range(from, to, &zone("America/New_York")),
+            (utc("2026-12-22T23:59:59Z"), to)
+        );
+        // 01:00 to 03:00 on the 22nd in Tokyo.
+        let (from, to) = (utc("2026-12-21T16:00:00Z"), utc("2026-12-21T18:00:00Z"));
+        assert_eq!(
+            fetch_range(from, to, &zone("Asia/Tokyo")),
+            (from, utc("2026-12-22T00:00:01Z"))
+        );
+        // A working day in London needs nothing more.
+        let (from, to) = day();
+        assert_eq!(fetch_range(from, to, &london()), (from, to));
+    }
+
+    #[test]
+    fn localizing_moves_timed_events_and_keeps_the_dates_of_all_day_ones() {
+        let tz = zone("Asia/Tokyo");
+        let mut timed = meeting("x", "2026-12-21T23:00:00", "2026-12-22T00:00:00");
+        localize(&mut timed, &tz);
+        let start = timed.start.unwrap();
+        assert_eq!(start.date_time, "2026-12-22T08:00:00.0000000");
+        assert_eq!(start.time_zone.as_deref(), Some("Asia/Tokyo"));
+
+        let mut leave = all_day("Leave", "2026-12-22", "2026-12-23", "oof");
+        localize(&mut leave, &tz);
+        assert_eq!(
+            leave.start.unwrap().date_time,
+            "2026-12-22T00:00:00.0000000"
+        );
+        assert_eq!(leave.end.unwrap().time_zone.as_deref(), Some("Asia/Tokyo"));
     }
 
     /// Without the offset these two would both read 01:30.
@@ -854,6 +946,7 @@ mod tests {
     fn time_zone_names_are_checked() {
         assert_eq!(parse_tz("Europe/London").unwrap(), london());
         assert_eq!(parse_tz("UTC").unwrap(), TimeZone::UTC);
+        assert!(parse_tz("Etc/Unknown").is_err());
         let err = parse_tz("GMT Standard Time").unwrap_err();
         assert_eq!(err.exit_code(), 2);
         assert!(err.to_string().contains("IANA"), "{err}");

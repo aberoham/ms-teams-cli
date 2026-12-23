@@ -200,17 +200,11 @@ pub async fn run(
             },
             Plan::Range(range),
         ) => {
-            // A wall-clock time in the hour the clocks repeat does not say which pass it is, so
-            // the table, which prints offsets, is worked out from UTC.
-            let zone = if format == OutputFormat::Human {
-                "UTC"
-            } else {
-                slots::tz_name(&range.tz)
-            };
-            let page =
-                api::calendar::list_events(&client, range.from, range.to, zone, pagination).await?;
-            let page = Page {
-                items: filter_events(page.items, &response, &show_as, include_cancelled),
+            let (from, to) = slots::fetch_range(range.from, range.to, &range.tz);
+            let page = api::calendar::list_events(&client, from, to, pagination).await?;
+            let items = events_in_range(page.items, &range);
+            let mut page = Page {
+                items: filter_events(items, &response, &show_as, include_cancelled),
                 next_link: page.next_link,
             };
             if format == OutputFormat::Human {
@@ -228,12 +222,16 @@ pub async fn run(
                 );
                 output::print_more_hint(&page);
             } else {
+                for event in &mut page.items {
+                    slots::localize(event, &range.tz);
+                }
                 output::print_success_page(format, &page, start);
             }
         }
 
         (CalendarCommand::Get { event_id, .. }, Plan::Zone(tz)) => {
-            let event = api::calendar::get_event(&client, &event_id, slots::tz_name(&tz)).await?;
+            let mut event = api::calendar::get_event(&client, &event_id).await?;
+            slots::localize(&mut event, &tz);
             output::print_success(format, &event, start);
         }
 
@@ -245,7 +243,8 @@ pub async fn run(
             },
             Plan::Range(range),
         ) => {
-            let events = api::calendar::list_all_events(&client, range.from, range.to).await?;
+            let (from, to) = slots::fetch_range(range.from, range.to, &range.tz);
+            let events = api::calendar::list_all_events(&client, from, to).await?;
             let busy = slots::busy(&events, range.from, range.to, &range.tz, ignore_tentative)?;
             let free: Vec<FreeSlot> =
                 slots::free(&busy, range.from, range.to, slots::minimum_gap(duration))
@@ -276,7 +275,8 @@ pub async fn run(
             },
             Plan::Range(range),
         ) => {
-            let events = api::calendar::list_all_events(&client, range.from, range.to).await?;
+            let (from, to) = slots::fetch_range(range.from, range.to, &range.tz);
+            let events = api::calendar::list_all_events(&client, from, to).await?;
             let busy: Vec<BusyInterval> =
                 slots::busy(&events, range.from, range.to, &range.tz, ignore_tentative)?
                     .iter()
@@ -329,6 +329,21 @@ fn check_event_id(event_id: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Drop the events that only the wider [`slots::fetch_range`] brought in, and order the rest by
+/// when they start for the reader: an all-day event starts at local midnight, not UTC's. An event
+/// whose times cannot be read is kept, last.
+fn events_in_range(events: Vec<Event>, range: &Range) -> Vec<Event> {
+    let mut placed: Vec<_> = events
+        .into_iter()
+        .map(|event| (slots::event_span(&event, &range.tz), event))
+        .filter(|(span, _)| {
+            span.is_none_or(|(start, end)| slots::overlaps(start, end, range.from, range.to))
+        })
+        .collect();
+    placed.sort_by_key(|(span, _)| span.map_or(Timestamp::MAX, |(start, _)| start));
+    placed.into_iter().map(|(_, event)| event).collect()
 }
 
 /// Apply `calendar list`'s client-side filters. An empty filter list lets every value through.

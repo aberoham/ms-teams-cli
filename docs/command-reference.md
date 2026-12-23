@@ -278,7 +278,7 @@ teams calendar free [--from ISO8601] [--to ISO8601] [--tz IANA_NAME] --duration 
 teams calendar busy [--from ISO8601] [--to ISO8601] [--tz IANA_NAME] [--ignore-tentative]
 ```
 
-Read-only. All four need the delegated permission `Calendars.Read`, which is not in the default login scopes: add it with `teams auth login --scopes "... Calendars.Read"`. Without it the command exits 4 with a hint that names the scope.
+Read-only. All four need the delegated permission `Calendars.Read`, which is not in the default login scopes: add it with `teams auth login --scopes "... Calendars.Read"`. If Graph refuses the read (403), the command exits 4 with a hint that names the scope.
 
 `list` reads Graph's `/me/calendarView`, which expands recurring meetings into their occurrences, ordered by start. The range defaults to now until the end of today in the `--tz` zone, which defaults to the system time zone. A time without an offset is read in that zone. `--response` and `--show-as` are repeatable and filter after the fetch; use `--all-pages` with them for every match. Cancelled events are left out unless `--include-cancelled` is given.
 
