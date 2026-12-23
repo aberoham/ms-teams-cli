@@ -118,6 +118,11 @@ fn with_calendar_scope_hint(client: &GraphClient, err: TeamsError) -> TeamsError
             ""
         };
         format!("an app-only token cannot read `/me`; {first}sign in as a user")
+    } else if token_from_env {
+        // That token's scopes say nothing of what the saved login has, so give no login command.
+        "the token in TEAMS_CLI_ACCESS_TOKEN is used ahead of any login, so replace it with one \
+         that has the permission, or unset it to use your saved login"
+            .to_string()
     } else {
         // A login replaces the profile's token, so ask again for what this one has.
         let scopes = if granted.is_empty() {
@@ -125,21 +130,12 @@ fn with_calendar_scope_hint(client: &GraphClient, err: TeamsError) -> TeamsError
         } else {
             ensure_offline_access(granted)
         };
-        let login = format!(
-            "`teams --profile {} auth login --scopes \"{scopes} {CALENDAR_SCOPE}\"` (add \
+        format!(
+            "it is not in the default login scopes, so sign in again and ask for it: \
+             `teams --profile {} auth login --scopes \"{scopes} {CALENDAR_SCOPE}\"` (add \
              `--device-code` on a machine with no browser)",
             client.token.profile
-        );
-        if token_from_env {
-            format!(
-                "the token in TEAMS_CLI_ACCESS_TOKEN is used ahead of any login, so replace it \
-                 with one that has the permission, or unset it and run {login}"
-            )
-        } else {
-            format!(
-                "it is not in the default login scopes, so sign in again and ask for it: {login}"
-            )
-        }
+        )
     };
     // The client's own hint for a 403 is general; this one replaces it.
     let message = message

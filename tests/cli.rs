@@ -3424,6 +3424,8 @@ fn calendar_403_with_a_token_from_the_environment_says_to_replace_it() {
         text.contains("TEAMS_CLI_ACCESS_TOKEN is used ahead"),
         "{text}"
     );
+    // Its scopes are not the saved login's, so a command built from them could drop some.
+    assert!(!text.contains("auth login --scopes"), "{text}");
 }
 
 /// Graph's first page holds only the 08:00 meeting; the all-day event that starts the reader's day
@@ -3490,4 +3492,28 @@ fn calendar_get_and_plain_list_give_times_in_the_readers_zone() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("2026-12-22T08:00:00.0000000"), "{text}");
     assert!(!text.contains("2026-12-21T23:00"), "{text}");
+}
+
+/// A POSIX rule gives an offset but no name to print, and UTC may not be what the user meant.
+#[cfg(unix)]
+#[test]
+fn calendar_warns_when_the_system_zone_has_no_name() {
+    let run = |tz: &[&str]| {
+        let output = teams()
+            .env("TZ", "GMT0BST,M3.5.0/1,M10.5.0")
+            .args([
+                "calendar",
+                "list",
+                "--from",
+                "9999-12-31",
+                "--output",
+                "json",
+            ])
+            .args(tz)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stderr).unwrap()
+    };
+    assert!(run(&[]).contains("times are in UTC"));
+    assert!(!run(&["--tz", "Europe/London"]).contains("times are in UTC"));
 }

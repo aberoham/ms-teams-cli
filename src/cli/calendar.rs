@@ -24,7 +24,7 @@ pub struct RangeArgs {
     #[arg(long)]
     to: Option<String>,
     /// IANA time zone for the times printed and for times given without an offset, such as
-    /// Europe/London [default: the system time zone]
+    /// Europe/London [default: the system time zone, or UTC if it has no name]
     #[arg(long, value_name = "IANA_NAME")]
     tz: Option<String>,
 }

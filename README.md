@@ -692,7 +692,7 @@ the permission, a hint names it and says how to get it.
   (`2026-03-16T09:00`, `2026-03-16`) they are read in the `--tz` zone; a bare date is the start
   of that day. Without `--from` the range starts now; without `--to` it ends at the end of the
   day `--from` is in.
-- `--tz` takes an IANA name such as `Europe/London` and defaults to the system time zone, or UTC
+- `--tz` takes an IANA name such as `Europe/London` and defaults to the system time zone, or UTC, with a warning,
   if that has no name. In `list` and `get`, `start` and `end` are wall-clock times in that zone
   (`{"dateTime": "2026-03-16T09:00:00.0000000", "timeZone": "Europe/London"}`). `free` and `busy`
   print RFC 3339 times with that zone's offset, and tables show the offset too. The rules come

@@ -12,16 +12,22 @@ use jiff::{
 use crate::error::{Result, TeamsError};
 use crate::models::calendar::{BusyEvent, BusyInterval, DateTimeTimeZone, Event, FreeSlot};
 
-/// The zone for `--tz`: the name given, else the system's, else UTC. Output names the
-/// zone, so a system zone without a name is no use here.
+/// The zone for `--tz`: the name given, else the system's, else UTC with a warning. Output names
+/// the zone, so a system zone without a name is no use here.
 pub fn resolve_tz(arg: Option<&str>) -> Result<TimeZone> {
-    match arg {
-        Some(name) => parse_tz(name),
-        None => Ok(TimeZone::system()
-            .iana_name()
-            .and_then(|name| parse_tz(name).ok())
-            .unwrap_or(TimeZone::UTC)),
+    if let Some(name) = arg {
+        return parse_tz(name);
     }
+    let system = TimeZone::system()
+        .iana_name()
+        .and_then(|name| parse_tz(name).ok());
+    Ok(system.unwrap_or_else(|| {
+        eprintln!(
+            "warning: the system time zone has no IANA name, so times are in UTC; \
+             pass --tz to choose a zone"
+        );
+        TimeZone::UTC
+    }))
 }
 
 pub fn parse_tz(name: &str) -> Result<TimeZone> {
@@ -82,6 +88,17 @@ pub fn parse_instant(value: &str, tz: &TimeZone) -> Result<Timestamp> {
         check_year(value, TimeZone::UTC.to_datetime(at).year())?;
         return Ok(at);
     }
+    let unreadable = || {
+        TeamsError::InvalidInput(format!(
+            "`{value}` is not a time this command reads. Use ISO 8601: 2026-01-15T09:00:00Z, \
+         2026-01-15T09:00:00+01:00, or without an offset (2026-01-15T09:00, 2026-01-15) to mean \
+         the --tz time zone"
+        ))
+    };
+    // `%Y` would take `26-01-15` for a day in the year 26.
+    if value.bytes().take_while(u8::is_ascii_digit).count() != 4 {
+        return Err(unreadable());
+    }
     for format in [
         "%Y-%m-%dT%H:%M:%S%.f",
         "%Y-%m-%dT%H:%M",
@@ -97,11 +114,7 @@ pub fn parse_instant(value: &str, tz: &TimeZone) -> Result<Timestamp> {
         check_year(value, date.year())?;
         return start_of_day(date, tz).ok_or_else(skipped);
     }
-    Err(TeamsError::InvalidInput(format!(
-        "`{value}` is not a time this command reads. Use ISO 8601: 2026-01-15T09:00:00Z, \
-         2026-01-15T09:00:00+01:00, or without an offset (2026-01-15T09:00, 2026-01-15) to mean \
-         the --tz time zone"
-    )))
+    Err(unreadable())
 }
 
 /// The range to query. Without `--from` it starts at `now`; without `--to` it ends at the end of
@@ -703,6 +716,19 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!((merged[0].start, merged[0].end), (from, to));
         assert_eq!(merged[0].events.len(), 2);
+    }
+
+    #[test]
+    fn a_short_year_is_refused() {
+        for value in [
+            "26-01-15",
+            "202-01-15",
+            "26-01-15T09:00",
+            "26-01-15 09:00:00",
+        ] {
+            let err = parse_instant(value, &TimeZone::UTC).unwrap_err();
+            assert!(err.to_string().contains("ISO 8601"), "{value}: {err}");
+        }
     }
 
     #[test]
