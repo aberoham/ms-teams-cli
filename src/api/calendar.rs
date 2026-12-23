@@ -1,6 +1,6 @@
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 
-use crate::config::DEFAULT_DELEGATED_SCOPES;
+use crate::config::{ensure_offline_access, DEFAULT_DELEGATED_SCOPES};
 use crate::error::{Result, TeamsError};
 use crate::models::calendar::Event;
 use crate::models::common::Page;
@@ -25,9 +25,18 @@ const SWEEP_PAGE_SIZE: u64 = 200;
 /// The delegated scope the calendar commands need. It is not in the default login scopes.
 pub const CALENDAR_SCOPE: &str = "Calendars.Read";
 
+/// The scopes that let these commands read the user's calendar in full. `Calendars.ReadBasic`
+/// does not: it leaves out fields such as the body preview.
+const READS_CALENDAR: &[&str] = &[
+    CALENDAR_SCOPE,
+    "Calendars.ReadWrite",
+    "Calendars.Read.Shared",
+    "Calendars.ReadWrite.Shared",
+];
+
 /// The form `startDateTime` and `endDateTime` take.
 fn graph_instant(at: DateTime<Utc>) -> String {
-    at.to_rfc3339_opts(SecondsFormat::Secs, true)
+    at.to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
 /// `Prefer: outlook.timezone="..."`: the zone Graph gives `start` and `end` in. Without it they
@@ -144,22 +153,37 @@ fn with_calendar_scope_hint(client: &GraphClient, err: TeamsError) -> TeamsError
     let granted = claims
         .as_ref()
         .and_then(|claims| claims.scp.as_deref())
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .trim();
     if granted
         .split_whitespace()
-        .any(|scope| scope.starts_with("Calendars.Read"))
+        .any(|scope| READS_CALENDAR.iter().any(|s| s.eq_ignore_ascii_case(scope)))
     {
         return TeamsError::PermissionDenied(message);
     }
-    let remedy = if claims.is_some_and(|claims| claims.auth_type() == "app-only") {
+    let remedy = if claims
+        .as_ref()
+        .is_some_and(|claims| claims.auth_type() == "app-only")
+    {
         "an app-only token cannot read `/me`; sign in as a user".to_string()
     } else {
+        // A login replaces the profile's token, so ask again for what this one has.
+        let scopes = if granted.is_empty() {
+            DEFAULT_DELEGATED_SCOPES.to_string()
+        } else {
+            ensure_offline_access(granted)
+        };
         format!(
             "it is not in the default login scopes, so sign in again and ask for it: \
-             `teams auth login --scopes \"{DEFAULT_DELEGATED_SCOPES} {CALENDAR_SCOPE}\"` (add \
-             `--device-code` on a machine with no browser)"
+             `teams --profile {} auth login --scopes \"{scopes} {CALENDAR_SCOPE}\"` (add \
+             `--device-code` on a machine with no browser)",
+            client.token.profile
         )
     };
+    // The client's own hint for a 403 is general; this one replaces it.
+    let message = message
+        .split_once("\nHint: ")
+        .map_or(message.as_str(), |(error, _)| error);
     TeamsError::PermissionDenied(format!(
         "{message}\nHint: calendar commands need the delegated Microsoft Graph permission \
          {CALENDAR_SCOPE}; {remedy}."
@@ -514,14 +538,59 @@ mod tests {
 
         assert!(message.contains("ErrorAccessDenied"), "{message}");
         assert!(message.contains("need the delegated Microsoft Graph permission Calendars.Read"));
+        // The login replaces the token, so it asks again for every scope this one has.
         assert!(
-            message.contains("teams auth login --scopes \"User.Read "),
+            message.contains(
+                "teams --profile default auth login --scopes \"User.Read Chat.ReadWrite \
+                 offline_access Calendars.Read\""
+            ),
             "{message}"
         );
+        // The general hint for a 403 would only repeat it.
+        assert_eq!(message.matches("Hint:").count(), 1, "{message}");
+    }
+
+    /// Without the profile, the login would replace another profile's token.
+    #[test]
+    fn the_login_hint_names_the_profile_in_use() {
+        let mut client = client_with_token(&jwt_with(serde_json::json!({ "scp": "User.Read" })));
+        client.token.profile = "work".into();
+        let err = with_calendar_scope_hint(&client, TeamsError::PermissionDenied("no".into()));
         assert!(
-            message.contains(" offline_access Calendars.Read\""),
-            "{message}"
+            err.to_string().contains("teams --profile work auth login"),
+            "{err}"
         );
+    }
+
+    /// `Calendars.ReadBasic` leaves out fields these commands print.
+    #[tokio::test]
+    async fn a_403_with_only_the_basic_calendar_scope_still_names_the_full_one() {
+        let token = jwt_with(serde_json::json!({ "scp": "User.Read Calendars.ReadBasic" }));
+        let message = forbidden(&token).await;
+        assert!(message.contains("calendar commands need"), "{message}");
+    }
+
+    /// The mocks answer with every field whatever was asked for, so a field dropped from
+    /// `$select` would otherwise go unnoticed.
+    #[test]
+    fn the_requests_ask_for_the_fields_the_commands_read() {
+        for select in [LIST_SELECT, GET_SELECT] {
+            let fields: Vec<&str> = select.split(',').collect();
+            for field in [
+                "id",
+                "subject",
+                "start",
+                "end",
+                "isAllDay",
+                "showAs",
+                "responseStatus",
+                "isCancelled",
+                "isOrganizer",
+            ] {
+                assert!(fields.contains(&field), "{field} is not in {select}");
+            }
+        }
+        assert!(GET_SELECT.split(',').any(|field| field == "attendees"));
     }
 
     /// A token the CLI cannot read (opaque, or from `TEAMS_CLI_ACCESS_TOKEN`) most likely lacks
@@ -530,7 +599,12 @@ mod tests {
     async fn a_403_with_an_unreadable_token_still_names_the_scope() {
         let message = forbidden("opaque-token").await;
         assert!(message.contains("Calendars.Read"), "{message}");
-        assert!(message.contains("teams auth login --scopes"), "{message}");
+        assert!(
+            message.contains(&format!(
+                "--scopes \"{DEFAULT_DELEGATED_SCOPES} Calendars.Read\""
+            )),
+            "{message}"
+        );
     }
 
     /// With the scope already granted, the refusal has another cause and logging in again would

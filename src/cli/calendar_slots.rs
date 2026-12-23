@@ -127,7 +127,7 @@ pub fn resolve_range(
 /// RFC 3339 with the offset `tz` has at that instant.
 pub fn format_instant(at: DateTime<Utc>, tz: Tz) -> String {
     at.with_timezone(&tz)
-        .to_rfc3339_opts(SecondsFormat::Secs, false)
+        .to_rfc3339_opts(SecondsFormat::AutoSi, false)
 }
 
 /// Graph's `2026-12-22T09:00:00.0000000`.
@@ -181,9 +181,10 @@ pub fn blocks(event: &Event, ignore_tentative: bool) -> bool {
         return false;
     }
     let response = event.response();
-    let committed = ["organizer", "accepted", "tentativelyAccepted"]
-        .iter()
-        .any(|answer| response.eq_ignore_ascii_case(answer));
+    let committed = event.organized()
+        || ["accepted", "tentativelyAccepted"]
+            .iter()
+            .any(|answer| response.eq_ignore_ascii_case(answer));
     committed && !(ignore_tentative && is_tentative(event))
 }
 
@@ -493,6 +494,33 @@ mod tests {
         let mut cancelled = at("accepted", "busy");
         cancelled.is_cancelled = Some(true);
         assert!(!blocks(&cancelled, false));
+    }
+
+    /// `isOrganizer` says whose event it is even where there was no invitation to answer.
+    #[test]
+    fn an_event_you_organize_blocks_without_a_recorded_answer() {
+        let mut own = event(
+            "x",
+            "2026-12-22T10:00:00",
+            "2026-12-22T11:00:00",
+            "none",
+            "busy",
+        );
+        assert!(!blocks(&own, false));
+        own.is_organizer = Some(true);
+        assert!(blocks(&own, false));
+        own.response_status = None;
+        assert!(blocks(&own, false));
+        own.show_as = Some("free".into());
+        assert!(!blocks(&own, false));
+    }
+
+    #[test]
+    fn a_fraction_of_a_second_is_kept() {
+        let at = parse_instant("2026-12-22T09:00:00.250Z", Tz::UTC).unwrap();
+        assert_eq!(format_instant(at, Tz::UTC), "2026-12-22T09:00:00.250+00:00");
+        let whole = utc("2026-12-22T09:00:00Z");
+        assert_eq!(format_instant(whole, Tz::UTC), "2026-12-22T09:00:00+00:00");
     }
 
     #[test]

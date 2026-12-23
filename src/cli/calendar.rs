@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use chrono_tz::Tz;
 use clap::{Args, Subcommand, ValueEnum};
 use std::time::Instant;
@@ -6,7 +6,7 @@ use std::time::Instant;
 use crate::api::{self, GraphClient, PaginationOpts};
 use crate::auth;
 use crate::config::ConfigFile;
-use crate::error::Result;
+use crate::error::{Result, TeamsError};
 use crate::models::calendar::{BusyInterval, DateTimeTimeZone, Event, FreeSlot};
 use crate::models::common::Page;
 use crate::output::{self, OutputFormat};
@@ -65,8 +65,9 @@ impl ResponseFilter {
         let answers: &[&str] = match self {
             Self::Accepted => &["accepted"],
             Self::Tentative => &["tentativelyAccepted"],
-            Self::Organizer => &["organizer"],
+            Self::Organizer => return event.organized(),
             Self::Declined => &["declined"],
+            Self::None if event.organized() => return false,
             Self::None => &["none", "notResponded"],
         };
         answers
@@ -128,7 +129,7 @@ pub enum CalendarCommand {
     },
     /// Get one event, with its attendees and their responses
     Get {
-        /// Event ID, from `calendar list`
+        /// Event ID, from `calendar list --output json`
         event_id: String,
         /// IANA time zone for the event's times, such as Europe/London [default: the system
         /// time zone]
@@ -172,14 +173,17 @@ pub async fn run(
     format: OutputFormat,
     pagination: &PaginationOpts,
 ) -> Result<()> {
-    // Times and zone names are checked first, so a mistyped one is a usage error rather than
-    // a sign-in prompt.
-    let now = Utc::now();
+    // Arguments are checked first, so a mistyped one is a usage error rather than a sign-in
+    // prompt. Whole seconds keep the minutes counted from now in step with the times printed.
+    let now = Utc::now().trunc_subsecs(0);
     let plan = match &cmd {
         CalendarCommand::List { range, .. }
         | CalendarCommand::Free { range, .. }
         | CalendarCommand::Busy { range, .. } => Plan::Range(range.resolve(now)?),
-        CalendarCommand::Get { tz, .. } => Plan::Zone(slots::resolve_tz(tz.as_deref())?),
+        CalendarCommand::Get { event_id, tz } => {
+            check_event_id(event_id)?;
+            Plan::Zone(slots::resolve_tz(tz.as_deref())?)
+        }
     };
 
     let token = auth::resolve_token(profile).await?;
@@ -315,6 +319,17 @@ enum Plan {
     Zone(Tz),
 }
 
+/// Refuse an ID that would address something other than an event: an empty one the whole
+/// collection, a dot segment its parent.
+fn check_event_id(event_id: &str) -> Result<()> {
+    if matches!(event_id.trim(), "" | "." | "..") {
+        return Err(TeamsError::InvalidInput(format!(
+            "`{event_id}` is not an event ID; `teams calendar list --output json` prints them"
+        )));
+    }
+    Ok(())
+}
+
 /// Apply `calendar list`'s client-side filters. An empty filter list lets every value through.
 fn filter_events(
     events: Vec<Event>,
@@ -436,6 +451,14 @@ mod tests {
             ids(&[Accepted, Organizer], &[], false),
             ["accepted", "mine", "elsewhere"]
         );
+    }
+
+    #[test]
+    fn an_event_you_organize_is_not_an_unanswered_invitation() {
+        let mut own = event("own", "none", "busy", false);
+        own.is_organizer = Some(true);
+        assert!(ResponseFilter::Organizer.matches(&own));
+        assert!(!ResponseFilter::None.matches(&own));
     }
 
     #[test]

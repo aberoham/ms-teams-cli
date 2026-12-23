@@ -121,6 +121,12 @@ impl Event {
             .unwrap_or("none")
     }
 
+    /// Whether the signed-in user organizes the event. Graph can say so in either field: an
+    /// appointment with no attendees has no invitation to answer.
+    pub fn organized(&self) -> bool {
+        self.is_organizer.unwrap_or(false) || self.response().eq_ignore_ascii_case("organizer")
+    }
+
     pub fn cancelled(&self) -> bool {
         self.is_cancelled.unwrap_or(false)
     }

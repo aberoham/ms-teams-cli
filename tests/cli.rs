@@ -3279,3 +3279,16 @@ fn calendar_rejects_a_year_out_of_range_before_auth() {
             .stdout(predicate::str::contains("INVALID_INPUT"));
     }
 }
+
+/// An empty ID, as from an unset shell variable, would read the whole events collection, and a
+/// dot segment another resource.
+#[test]
+fn calendar_get_rejects_an_id_that_names_no_event_before_auth() {
+    for id in ["", "  ", ".", ".."] {
+        teams()
+            .args(["calendar", "get", id, "--tz", "UTC", "--output", "json"])
+            .assert()
+            .code(2)
+            .stdout(predicate::str::contains("INVALID_INPUT"));
+    }
+}
