@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+## v0.14.0 - 2026-11-30
+
+### Added
+
+- `teams chat members add --history all|none|TIMESTAMP` sets how much earlier chat history the new member sees. `all` shares the whole history (Graph's `visibleHistoryStartDateTime` of `0001-01-01T00:00:00Z`), an RFC 3339 timestamp shares messages from that time on, and `none` shares nothing. In JSON output, the member record the command prints and `chat members list` now include `visibleHistoryStartDateTime` when Graph returns it; the human table is unchanged. Without the option the request is unchanged and shares no history. A value that is not `all`, `none` or RFC 3339 is a usage error (exit code 2) before any request is sent. Team and channel member adds never send the field, and `chat create` does not take the option, because a new chat has no earlier history.
+- `--hold-presence[=BOOL]`, `TEAMS_CLI_HOLD_PRESENCE` and a profile's `hold_presence = true` keep an account used only through the CLI shown as Available in Teams, instead of Offline, while it runs commands. When on, before each command other than `auth`, `config`, `completions`, `listen` and `presence`, the CLI sets its presence session to `Available`, expiring after one hour, at most once every four minutes per profile; Graph fades it to Away within ten minutes of the last command. A failed write only warns. A session from `presence set` is left alone until it expires, and a preferred presence such as "Appear offline" still outranks it. It is off by default, because Graph ranks an Available session above an idle Teams client's Away: on a person's own account, a script or agent polling in their absence would keep them shown as Available. It needs the `Presence.ReadWrite` scope, which is in the default login scopes.
+
+### Fixed
+
+- `teams chat members add` no longer reports a parse error after a successful add. Graph documents the answer as `201 Created` with a `Location` header and no body, which the CLI tried to read as the member. It now reads the member back from that location; if the read-back fails, it warns on stderr and returns only the membership ID from the header, with exit code 0, so the add is not repeated.
+
+### Changed
+
+- `hyper` moves to 1.13.0, with HTTP/1 and HTTP/2 fixes that reach `teams listen` and Graph requests (among them dropping `Content-Length` when a response also carries `Transfer-Encoding`, and an error when a body ends short of its `Content-Length`). `clap` 4.6.10, `sha2` 0.11.2 and `anyhow` 1.0.105 are patch updates.
+
 ## v0.13.1-alpha.2 - 2026-11-27
 
 Fork prerelease: upstream v0.13.0 with the changes in v0.13.1-alpha.1 and the change below, proposed upstream as osodevops/ms-teams-cli#147.
