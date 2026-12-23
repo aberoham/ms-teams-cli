@@ -4,8 +4,8 @@
 //! Nothing here calls Graph, so all of it is tested with fixed instants.
 
 use chrono::{
-    DateTime, Duration, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat, TimeZone,
-    Utc,
+    DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat,
+    TimeZone, Utc,
 };
 use chrono_tz::Tz;
 
@@ -49,11 +49,23 @@ fn start_of_day(date: NaiveDate, tz: Tz) -> DateTime<Utc> {
         .unwrap_or_else(|| midnight.and_utc())
 }
 
+/// Refuse a year Graph cannot take. Its times run from year 1 to 9999; a year less at each end
+/// leaves room to add or take a day.
+fn check_year(value: &str, year: i32) -> Result<()> {
+    if (2..=9998).contains(&year) {
+        return Ok(());
+    }
+    Err(TeamsError::InvalidInput(format!(
+        "`{value}` is out of range: use a year from 0002 to 9998"
+    )))
+}
+
 /// Read a `--from` / `--to` value: RFC 3339 with an offset, or a date-time or date without one,
 /// which is read in `tz`. A bare date is the start of that day.
 pub fn parse_instant(value: &str, tz: Tz) -> Result<DateTime<Utc>> {
     let value = value.trim();
     if let Ok(at) = DateTime::parse_from_rfc3339(value) {
+        check_year(value, at.year())?;
         return Ok(at.with_timezone(&Utc));
     }
     for format in [
@@ -63,6 +75,7 @@ pub fn parse_instant(value: &str, tz: Tz) -> Result<DateTime<Utc>> {
         "%Y-%m-%d %H:%M",
     ] {
         if let Ok(naive) = NaiveDateTime::parse_from_str(value, format) {
+            check_year(value, naive.year())?;
             return local_to_utc(naive, tz).ok_or_else(|| {
                 TeamsError::InvalidInput(format!(
                     "`{value}` does not exist in {tz}: the clocks skip it. Give a UTC offset or \
@@ -72,6 +85,7 @@ pub fn parse_instant(value: &str, tz: Tz) -> Result<DateTime<Utc>> {
         }
     }
     if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
+        check_year(value, date.year())?;
         return Ok(start_of_day(date, tz));
     }
     Err(TeamsError::InvalidInput(format!(
@@ -219,6 +233,12 @@ pub fn busy<'a>(
     merged
 }
 
+/// `--duration` as a length of time. One too long for chrono is longer than any range, so the
+/// longest it holds finds the same gaps: none.
+pub fn minimum_gap(minutes: i64) -> Duration {
+    Duration::try_minutes(minutes).unwrap_or(Duration::MAX)
+}
+
 /// The gaps of at least `min` between `from` and `to` that `busy` leaves. `busy` must be sorted
 /// and merged, as [`busy`] returns it.
 pub fn free(
@@ -361,6 +381,13 @@ mod tests {
         // 09:00-09:30 is 30 minutes, 10:00-11:00 is exactly 60, 16:59-17:00 is one.
         assert_eq!(slots(&events, 60, false), pairs(&[("10:00", "11:00")]));
         assert_eq!(slots(&events, 61, false), pairs(&[]));
+    }
+
+    #[test]
+    fn a_duration_longer_than_any_range_finds_no_gap() {
+        let (from, to) = day();
+        assert_eq!(minimum_gap(30), Duration::minutes(30));
+        assert!(free(&[], from, to, minimum_gap(i64::MAX)).is_empty());
     }
 
     #[test]
@@ -615,6 +642,22 @@ mod tests {
         let unreadable = parse_instant("tomorrow", LONDON).unwrap_err();
         assert_eq!(unreadable.exit_code(), 2);
         assert!(unreadable.to_string().contains("ISO 8601"), "{unreadable}");
+    }
+
+    /// chrono reads years far outside what Graph takes, and arithmetic on them overflows.
+    #[test]
+    fn a_year_graph_cannot_take_is_invalid_input() {
+        for value in [
+            "+262142-12-31T00:00",
+            "-262143-01-01T00:00",
+            "+262142-12-31T00:00:00Z",
+            "9999-12-31",
+            "0001-01-01T00:00:00Z",
+        ] {
+            let err = resolve_range(Some(value), None, LONDON, utc("2026-07-01T12:00:00Z"))
+                .expect_err(value);
+            assert_eq!(err.exit_code(), 2, "{value}: {err}");
+        }
     }
 
     /// 01:30 happens twice when the clocks go back; the first is the one in summer time.

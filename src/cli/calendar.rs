@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use clap::{Args, Subcommand, ValueEnum};
 use std::time::Instant;
@@ -243,7 +243,7 @@ pub async fn run(
             let events = api::calendar::list_all_events(&client, range.from, range.to).await?;
             let busy = slots::busy(&events, range.from, range.to, range.tz, ignore_tentative);
             let free: Vec<FreeSlot> =
-                slots::free(&busy, range.from, range.to, Duration::minutes(duration))
+                slots::free(&busy, range.from, range.to, slots::minimum_gap(duration))
                     .into_iter()
                     .map(|(from, to)| slots::free_slot(from, to, range.tz))
                     .collect();

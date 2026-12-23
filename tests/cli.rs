@@ -3261,3 +3261,21 @@ fn documented_calendar_commands_parse_before_authentication() {
             .code(3);
     }
 }
+
+/// A date chrono can hold but not add a day to is a usage error, not a panic (exit code 101).
+#[test]
+fn calendar_rejects_a_year_out_of_range_before_auth() {
+    for command in [
+        &["calendar", "list"][..],
+        &["calendar", "busy"],
+        &["calendar", "free", "--duration", "30"],
+    ] {
+        teams()
+            .args(command)
+            .args(["--from", "+262142-12-31T00:00", "--tz", "UTC"])
+            .args(["--output", "json"])
+            .assert()
+            .code(2)
+            .stdout(predicate::str::contains("INVALID_INPUT"));
+    }
+}
