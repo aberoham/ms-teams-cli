@@ -3301,6 +3301,14 @@ fn calendar_against_graph(
     reply: impl Fn(&str) -> (&'static str, serde_json::Value) + Send + 'static,
     args: &[&str],
 ) -> (std::process::Output, Vec<String>) {
+    calendar_against_graph_with_env(reply, args, &[])
+}
+
+fn calendar_against_graph_with_env(
+    reply: impl Fn(&str) -> (&'static str, serde_json::Value) + Send + 'static,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> (std::process::Output, Vec<String>) {
     let proxy = InspectingProxy::answering(move |request| {
         let (status, body) = reply(&request.line);
         http_reply(
@@ -3315,6 +3323,7 @@ fn calendar_against_graph(
     let output = proxy
         .teams()
         .env("SSL_CERT_FILE", &bundle)
+        .envs(env.iter().copied())
         .arg("calendar")
         .args(args)
         .args(["--retry", "0"])
@@ -3497,23 +3506,27 @@ fn calendar_get_and_plain_list_give_times_in_the_readers_zone() {
 /// A POSIX rule gives an offset but no name to print, and UTC may not be what the user meant.
 #[cfg(unix)]
 #[test]
-fn calendar_warns_when_the_system_zone_has_no_name() {
-    let run = |tz: &[&str]| {
-        let output = teams()
-            .env("TZ", "GMT0BST,M3.5.0/1,M10.5.0")
-            .args([
-                "calendar",
-                "list",
-                "--from",
-                "9999-12-31",
-                "--output",
-                "json",
-            ])
-            .args(tz)
-            .output()
-            .unwrap();
-        String::from_utf8(output.stderr).unwrap()
+fn calendar_falls_back_to_utc_with_a_warning_when_the_system_zone_has_no_name() {
+    let run = |tz: &'static [&'static str]| {
+        let args = [&["list", "--from", "2026-07-01", "--output", "json"], tz].concat();
+        let reply = |_: &str| ("200 OK", serde_json::json!({ "value": [] }));
+        let env = [("TZ", "GMT0BST,M3.5.0/1,M10.5.0")];
+        let (output, lines) = calendar_against_graph_with_env(reply, &args, &env);
+        // The warning must not reach stdout, which is JSON.
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["success"], true);
+        (String::from_utf8(output.stderr).unwrap(), lines)
     };
-    assert!(run(&[]).contains("times are in UTC"));
-    assert!(!run(&["--tz", "Europe/London"]).contains("times are in UTC"));
+    let (stderr, lines) = run(&[]);
+    assert!(stderr.contains("times are in UTC"), "{stderr}");
+    assert!(
+        lines[0].contains("startDateTime=2026-07-01T00%3A00%3A00Z"),
+        "{lines:?}"
+    );
+    let (stderr, lines) = run(&["--tz", "Europe/London"]);
+    assert!(!stderr.contains("times are in UTC"), "{stderr}");
+    assert!(
+        lines[0].contains("startDateTime=2026-06-30T23%3A00%3A00Z"),
+        "{lines:?}"
+    );
 }

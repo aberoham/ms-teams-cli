@@ -66,7 +66,7 @@ teams calendar free --from 2026-01-05T09:00 --to 2026-01-05T17:30 --tz Europe/Lo
 teams calendar busy --from 2026-01-05T09:00 --to 2026-01-05T17:30 --tz Europe/London --output json
 ```
 
-- Needs the `Calendars.Read` scope, which is not in the default login. Exit code 4 with a hint naming `Calendars.Read` means the token lacks the scope. Pass on what the hint says to do. A login command in it names their profile and keeps the scopes they already have, so ask them to run it exactly as printed. Do not retry.
+- Needs the `Calendars.Read` scope, which is not in the default login. Exit code 4 with a hint naming `Calendars.Read` means the token lacks the scope, or the CLI cannot tell. Pass on what the hint says to do. A login command in it names their profile and keeps the scopes they already have, so ask them to run it exactly as printed. Do not retry.
 - Always pass `--tz` with the user's IANA zone (ask if unknown). Times without an offset are read in that zone; a bare date is the start of that day. No `--from` means now, no `--to` means the end of that day.
 - `list` returns Graph events: `start.dateTime` and `end.dateTime` are wall-clock times in `--tz`, with no offset. `free` and `busy` return RFC 3339 times with the offset.
 - `--response` (`accepted`, `tentative`, `organizer`, `declined`, `none`) and `--show-as` (`busy`, `tentative`, `free`, `oof`, `workingElsewhere`) repeat. `list` always returns every match in the range.
