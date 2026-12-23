@@ -58,18 +58,18 @@ Read-only. `meeting list` shows only meetings you created; use `calendar` for wh
 
 ```bash
 teams calendar list --tz Europe/London --output json
-teams calendar list --from 2026-01-05 --to 2026-01-10 --tz Europe/London --all-pages --output json
-teams calendar list --from 2026-01-05T09:00 --to 2026-01-05T17:30 --tz Europe/London --response accepted --response organizer --show-as busy --all-pages --output json
+teams calendar list --from 2026-01-05 --to 2026-01-10 --tz Europe/London --output json
+teams calendar list --from 2026-01-05T09:00 --to 2026-01-05T17:30 --tz Europe/London --response accepted --response organizer --show-as busy --output json
 teams calendar get <event-id> --tz Europe/London --output json
 teams calendar free --from 2026-01-05T09:00 --to 2026-01-05T17:30 --tz Europe/London --duration 30 --output json
 teams calendar free --from 2026-01-05T09:00 --to 2026-01-05T17:30 --tz Europe/London --duration 60 --ignore-tentative --output json
 teams calendar busy --from 2026-01-05T09:00 --to 2026-01-05T17:30 --tz Europe/London --output json
 ```
 
-- Needs the `Calendars.Read` scope, which is not in the default login. Exit code 4 with a hint naming `Calendars.Read` means the user has to sign in again. Ask them to run the login command in the hint exactly as printed: it names their profile and keeps the scopes they already have. Do not retry.
+- Needs the `Calendars.Read` scope, which is not in the default login. Exit code 4 with a hint naming `Calendars.Read` means the user has to sign in again. Pass on what the hint says to do. A login command in it names their profile and keeps the scopes they already have, so ask them to run it exactly as printed. Do not retry.
 - Always pass `--tz` with the user's IANA zone (ask if unknown). Times without an offset are read in that zone; a bare date is the start of that day. No `--from` means now, no `--to` means the end of that day.
 - `list` returns Graph events: `start.dateTime` and `end.dateTime` are wall-clock times in `--tz`, with no offset. `free` and `busy` return RFC 3339 times with the offset.
-- `--response` (`accepted`, `tentative`, `organizer`, `declined`, `none`) and `--show-as` (`busy`, `tentative`, `free`, `oof`, `workingElsewhere`) repeat, and filter after the fetch: add `--all-pages`, or check `metadata.has_more`.
+- `--response` (`accepted`, `tentative`, `organizer`, `declined`, `none`) and `--show-as` (`busy`, `tentative`, `free`, `oof`, `workingElsewhere`) repeat. `list` always returns every match in the range.
 - `free` gives gaps of at least `--duration` minutes as `data[].start`, `end`, `durationMinutes`. It counts the whole range, nights included: pass the working hours as `--from` and `--to`, one day at a time.
 - Accepted, organized and tentatively accepted events block unless shown as free or cancelled. Unanswered and declined invitations do not block: check `calendar list --response none` before promising a slot. `--ignore-tentative` treats tentative events as free time.
 - Calendar subjects, attendees and `bodyPreview` are private: quote only what the task needs.

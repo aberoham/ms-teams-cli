@@ -2,7 +2,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use jiff::{tz::TimeZone, Timestamp};
 use std::time::Instant;
 
-use crate::api::{self, GraphClient, PaginationOpts};
+use crate::api::{self, GraphClient};
 use crate::auth;
 use crate::config::ConfigFile;
 use crate::error::{Result, TeamsError};
@@ -111,8 +111,7 @@ pub enum CalendarCommand {
     /// Calendars.Read, which is not in the default login scopes: sign in with
     /// `teams auth login --scopes "... Calendars.Read"`.
     ///
-    /// --response and --show-as filter the events after they are fetched, so with them a page
-    /// can hold fewer events than --page-size; add --all-pages to see every match in the range.
+    /// Prints every event in the range, whatever --page-size is, so --all-pages is not needed.
     List {
         #[command(flatten)]
         range: RangeArgs,
@@ -170,7 +169,6 @@ pub async fn run(
     config: &ConfigFile,
     profile: &str,
     format: OutputFormat,
-    pagination: &PaginationOpts,
 ) -> Result<()> {
     // Arguments are checked first, so a mistyped one is a usage error rather than a sign-in
     // prompt. Whole seconds keep the minutes counted from now in step with the times printed.
@@ -201,11 +199,11 @@ pub async fn run(
             Plan::Range(range),
         ) => {
             let (from, to) = slots::fetch_range(range.from, range.to, &range.tz);
-            let page = api::calendar::list_events(&client, from, to, pagination).await?;
-            let items = events_in_range(page.items, &range);
+            let events = api::calendar::list_events(&client, from, to).await?;
+            let events = events_in_range(events, &range);
             let mut page = Page {
-                items: filter_events(items, &response, &show_as, include_cancelled),
-                next_link: page.next_link,
+                items: filter_events(events, &response, &show_as, include_cancelled),
+                next_link: None,
             };
             if format == OutputFormat::Human {
                 output::table::print_table(
@@ -220,7 +218,6 @@ pub async fn run(
                     ],
                     page.items.iter().map(|e| event_row(e, &range.tz)).collect(),
                 );
-                output::print_more_hint(&page);
             } else {
                 for event in &mut page.items {
                     slots::localize(event, &range.tz);
@@ -244,7 +241,7 @@ pub async fn run(
             Plan::Range(range),
         ) => {
             let (from, to) = slots::fetch_range(range.from, range.to, &range.tz);
-            let events = api::calendar::list_all_events(&client, from, to).await?;
+            let events = api::calendar::list_events(&client, from, to).await?;
             let busy = slots::busy(&events, range.from, range.to, &range.tz, ignore_tentative)?;
             let free: Vec<FreeSlot> =
                 slots::free(&busy, range.from, range.to, slots::minimum_gap(duration))
@@ -276,7 +273,7 @@ pub async fn run(
             Plan::Range(range),
         ) => {
             let (from, to) = slots::fetch_range(range.from, range.to, &range.tz);
-            let events = api::calendar::list_all_events(&client, from, to).await?;
+            let events = api::calendar::list_events(&client, from, to).await?;
             let busy: Vec<BusyInterval> =
                 slots::busy(&events, range.from, range.to, &range.tz, ignore_tentative)?
                     .iter()

@@ -3,7 +3,6 @@ use jiff::Timestamp;
 use crate::config::{ensure_offline_access, DEFAULT_DELEGATED_SCOPES};
 use crate::error::{Result, TeamsError};
 use crate::models::calendar::Event;
-use crate::models::common::Page;
 
 use super::client::{GraphClient, PaginationOpts};
 use super::endpoints;
@@ -19,8 +18,8 @@ const GET_SELECT: &str = "id,subject,start,end,isAllDay,showAs,responseStatus,is
     isOrganizer,isOnlineMeeting,onlineMeeting,organizer,location,type,seriesMasterId,sensitivity,\
     webLink,bodyPreview,attendees";
 
-/// Page size when every event in a range is needed, whatever `--page-size` says.
-const SWEEP_PAGE_SIZE: u64 = 200;
+/// Page size for reading every event in a range.
+const RANGE_PAGE_SIZE: u64 = 200;
 
 /// The delegated scope the calendar commands need. It is not in the default login scopes.
 pub const CALENDAR_SCOPE: &str = "Calendars.Read";
@@ -34,19 +33,18 @@ const READS_CALENDAR: &[&str] = &[
     "Calendars.ReadWrite.Shared",
 ];
 
-/// Events between `from` and `to`, by start time, with recurring series expanded into their
-/// occurrences. Times are in UTC, which unlike a wall-clock time in another zone always names one
-/// instant.
+/// Every event between `from` and `to`, with recurring series expanded into their occurrences.
+/// Times are in UTC, which unlike a wall-clock time in another zone always names one instant.
 ///
-/// Graph matches an all-day event against its UTC days, not the reader's: pass the range that
-/// [`crate::cli::calendar_slots::fetch_range`] gives.
+/// Graph matches and sorts an all-day event by its UTC day, not the reader's. Pass the range that
+/// [`crate::cli::calendar_slots::fetch_range`] gives. One page of the answer may hold none of the
+/// reader's events, or not the earliest, so this always reads them all.
 pub async fn list_events(
     client: &GraphClient,
     from: Timestamp,
     to: Timestamp,
-    pagination: &PaginationOpts,
-) -> Result<Page<Event>> {
-    list_events_at(client, &endpoints::my_calendar_view(), from, to, pagination).await
+) -> Result<Vec<Event>> {
+    list_events_at(client, &endpoints::my_calendar_view(), from, to).await
 }
 
 pub(crate) async fn list_events_at(
@@ -54,10 +52,9 @@ pub(crate) async fn list_events_at(
     url: &str,
     from: Timestamp,
     to: Timestamp,
-    pagination: &PaginationOpts,
-) -> Result<Page<Event>> {
+) -> Result<Vec<Event>> {
     let (from, to) = (from.to_string(), to.to_string());
-    client
+    let page = client
         .get_paged(
             url,
             &[
@@ -66,32 +63,14 @@ pub(crate) async fn list_events_at(
                 ("$select", LIST_SELECT),
                 ("$orderby", "start/dateTime"),
             ],
-            pagination,
+            &PaginationOpts {
+                page_size: RANGE_PAGE_SIZE,
+                all_pages: true,
+            },
         )
         .await
-        .map_err(|err| with_calendar_scope_hint(client, err))
-}
-
-/// Every event between `from` and `to`, for the free and busy arithmetic.
-pub async fn list_all_events(
-    client: &GraphClient,
-    from: Timestamp,
-    to: Timestamp,
-) -> Result<Vec<Event>> {
-    list_all_events_at(client, &endpoints::my_calendar_view(), from, to).await
-}
-
-pub(crate) async fn list_all_events_at(
-    client: &GraphClient,
-    url: &str,
-    from: Timestamp,
-    to: Timestamp,
-) -> Result<Vec<Event>> {
-    let sweep = PaginationOpts {
-        page_size: SWEEP_PAGE_SIZE,
-        all_pages: true,
-    };
-    Ok(list_events_at(client, url, from, to, &sweep).await?.items)
+        .map_err(|err| with_calendar_scope_hint(client, err))?;
+    Ok(page.items)
 }
 
 /// One event, with its attendees. Times are in UTC.
@@ -128,11 +107,17 @@ fn with_calendar_scope_hint(client: &GraphClient, err: TeamsError) -> TeamsError
     {
         return TeamsError::PermissionDenied(message);
     }
+    let token_from_env = std::env::var_os("TEAMS_CLI_ACCESS_TOKEN").is_some();
     let remedy = if claims
         .as_ref()
         .is_some_and(|claims| claims.auth_type() == "app-only")
     {
-        "an app-only token cannot read `/me`; sign in as a user".to_string()
+        let first = if token_from_env {
+            "unset TEAMS_CLI_ACCESS_TOKEN, which is used ahead of any login, and "
+        } else {
+            ""
+        };
+        format!("an app-only token cannot read `/me`; {first}sign in as a user")
     } else {
         // A login replaces the profile's token, so ask again for what this one has.
         let scopes = if granted.is_empty() {
@@ -145,7 +130,7 @@ fn with_calendar_scope_hint(client: &GraphClient, err: TeamsError) -> TeamsError
              `--device-code` on a machine with no browser)",
             client.token.profile
         );
-        if std::env::var_os("TEAMS_CLI_ACCESS_TOKEN").is_some() {
+        if token_from_env {
             format!(
                 "the token in TEAMS_CLI_ACCESS_TOKEN is used ahead of any login, so replace it \
                  with one that has the permission, or unset it and run {login}"
@@ -212,13 +197,6 @@ mod tests {
         (utc("2026-12-22T09:00:00Z"), utc("2026-12-22T17:00:00Z"))
     }
 
-    fn one_page(page_size: u64) -> PaginationOpts {
-        PaginationOpts {
-            page_size,
-            all_pages: false,
-        }
-    }
-
     fn graph_event(id: &str, start: &str, end: &str) -> serde_json::Value {
         serde_json::json!({
             "id": id,
@@ -243,37 +221,32 @@ mod tests {
             .and(query_param("endDateTime", "2026-12-22T17:00:00Z"))
             .and(query_param("$orderby", "start/dateTime"))
             .and(query_param("$select", LIST_SELECT))
-            .and(query_param("$top", "25"))
+            .and(query_param("$top", "200"))
             .and(header("Authorization", "Bearer test-token"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "value": [graph_event("standup", "2026-12-22T09:00:00", "2026-12-22T09:15:00")],
-                "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/calendarView?$skip=25"
+                "value": [graph_event("standup", "2026-12-22T09:00:00", "2026-12-22T09:15:00")]
             })))
             .expect(1)
             .mount(&server)
             .await;
 
         let (from, to) = range();
-        let page = list_events_at(
+        let events = list_events_at(
             &test_client(),
             &endpoints::my_calendar_view_at(&server.uri()),
             from,
             to,
-            &one_page(25),
         )
         .await
         .unwrap();
 
-        assert_eq!(page.items.len(), 1);
-        assert_eq!(page.items[0].subject.as_deref(), Some("standup"));
-        assert_eq!(page.items[0].response(), "accepted");
-        // One page keeps Graph's link, so the caller can report `has_more`.
-        assert!(page.next_link.unwrap().contains("$skip=25"));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].subject.as_deref(), Some("standup"));
+        assert_eq!(events[0].response(), "accepted");
     }
 
-    /// `free` and `busy` must see the whole range whatever `--page-size` is.
     #[tokio::test]
-    async fn the_sweep_for_free_and_busy_reads_every_page() {
+    async fn a_range_is_read_to_its_last_page() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/me/calendarView"))
@@ -297,7 +270,7 @@ mod tests {
             .await;
 
         let (from, to) = range();
-        let events = list_all_events_at(
+        let events = list_events_at(
             &test_client(),
             &endpoints::my_calendar_view_at(&server.uri()),
             from,
@@ -388,7 +361,6 @@ mod tests {
             &endpoints::my_calendar_view_at(&server.uri()),
             from,
             to,
-            &one_page(50),
         )
         .await
         .unwrap_err();

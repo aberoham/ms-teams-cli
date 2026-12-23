@@ -280,7 +280,7 @@ teams calendar busy [--from ISO8601] [--to ISO8601] [--tz IANA_NAME] [--ignore-t
 
 Read-only. All four need the delegated permission `Calendars.Read`, which is not in the default login scopes: add it with `teams auth login --scopes "... Calendars.Read"`. If Graph refuses the read (403), the command exits 4 with a hint that names the scope.
 
-`list` reads Graph's `/me/calendarView`, which expands recurring meetings into their occurrences, ordered by start. The range defaults to now until the end of today in the `--tz` zone, which defaults to the system time zone. A time without an offset is read in that zone. `--response` and `--show-as` are repeatable and filter after the fetch; use `--all-pages` with them for every match. Cancelled events are left out unless `--include-cancelled` is given.
+`list` reads Graph's `/me/calendarView`, which expands recurring meetings into their occurrences, ordered by start. The range defaults to now until the end of today in the `--tz` zone, which defaults to the system time zone. A time without an offset is read in that zone. `--response` and `--show-as` are repeatable. Every event in the range is returned, whatever `--page-size` is. Cancelled events are left out unless `--include-cancelled` is given.
 
 `free` lists the gaps of at least `--duration` minutes and `busy` the merged busy intervals with their events. Events you organize, accepted or tentatively accepted block unless they are cancelled or shown as free; `--ignore-tentative` drops the tentative ones. Both read every page of the range and apply no working hours.
 

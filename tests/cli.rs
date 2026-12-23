@@ -3262,7 +3262,7 @@ fn documented_calendar_commands_parse_before_authentication() {
     }
 }
 
-/// A date chrono can hold but not add a day to is a usage error, not a panic (exit code 101).
+/// Graph takes no such year, and a day more has to fit on either side.
 #[test]
 fn calendar_rejects_a_year_out_of_range_before_auth() {
     for command in [
@@ -3270,13 +3270,15 @@ fn calendar_rejects_a_year_out_of_range_before_auth() {
         &["calendar", "busy"],
         &["calendar", "free", "--duration", "30"],
     ] {
-        teams()
-            .args(command)
-            .args(["--from", "+262142-12-31T00:00", "--tz", "UTC"])
-            .args(["--output", "json"])
-            .assert()
-            .code(2)
-            .stdout(predicate::str::contains("INVALID_INPUT"));
+        for from in ["9999-12-31", "0001-01-01T00:00:00Z"] {
+            teams()
+                .args(command)
+                .args(["--from", from, "--tz", "UTC", "--output", "json"])
+                .assert()
+                .code(2)
+                .stdout(predicate::str::contains("INVALID_INPUT"))
+                .stdout(predicate::str::contains("out of range"));
+        }
     }
 }
 
@@ -3293,14 +3295,14 @@ fn calendar_get_rejects_an_id_that_names_no_event_before_auth() {
     }
 }
 
-/// Runs `teams calendar ...` against a Graph that answers every request with `status` and `body`,
-/// and returns what it printed and the request lines Graph saw.
+/// Runs `teams calendar ...` against a Graph that answers each request line with the status and
+/// body `reply` gives, and returns what it printed and the request lines Graph saw.
 fn calendar_against_graph(
-    status: &'static str,
-    body: serde_json::Value,
+    reply: impl Fn(&str) -> (&'static str, serde_json::Value) + Send + 'static,
     args: &[&str],
 ) -> (std::process::Output, Vec<String>) {
-    let proxy = InspectingProxy::answering(move |_| {
+    let proxy = InspectingProxy::answering(move |request| {
+        let (status, body) = reply(&request.line);
         http_reply(
             status,
             &[("Content-Type", "application/json")],
@@ -3358,7 +3360,7 @@ fn calendar_commands_see_all_day_leave_after_midnight_utc() {
     ];
     for command in [&["list"][..], &["busy"], &["free", "--duration", "30"]] {
         let args = [command, &range[..]].concat();
-        let (output, lines) = calendar_against_graph("200 OK", leave_and_meetings(), &args);
+        let (output, lines) = calendar_against_graph(|_| ("200 OK", leave_and_meetings()), &args);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert_eq!(lines.len(), 1);
         assert!(
@@ -3394,14 +3396,14 @@ fn calendar_list_orders_and_prints_events_in_the_readers_zone() {
             format,
         ]
     };
-    let (output, _) = calendar_against_graph("200 OK", leave_and_meetings(), &args("human"));
+    let (output, _) = calendar_against_graph(|_| ("200 OK", leave_and_meetings()), &args("human"));
     let table = String::from_utf8(output.stdout).unwrap();
     let leave = table.find("Leave").expect(&table);
     let early = table.find("2026-12-22 08:00 +09:00").expect(&table);
     assert!(leave < early, "{table}");
     assert!(!table.contains("Later"), "{table}");
 
-    let (output, _) = calendar_against_graph("200 OK", leave_and_meetings(), &args("json"));
+    let (output, _) = calendar_against_graph(|_| ("200 OK", leave_and_meetings()), &args("json"));
     let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(envelope["data"][0]["subject"], "Leave");
     assert_eq!(
@@ -3415,11 +3417,51 @@ fn calendar_list_orders_and_prints_events_in_the_readers_zone() {
 fn calendar_403_with_a_token_from_the_environment_says_to_replace_it() {
     let body = serde_json::json!({ "error": { "code": "ErrorAccessDenied", "message": "No." } });
     let args = ["list", "--tz", "UTC", "--output", "json"];
-    let (output, _) = calendar_against_graph("403 Forbidden", body, &args);
+    let (output, _) = calendar_against_graph(move |_| ("403 Forbidden", body.clone()), &args);
     assert_eq!(output.status.code(), Some(4));
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(
         text.contains("TEAMS_CLI_ACCESS_TOKEN is used ahead"),
         "{text}"
     );
+}
+
+/// Graph's first page holds only the 08:00 meeting; the all-day event that starts the reader's day
+/// comes on the second. A small `--page-size` must not hide it.
+#[test]
+fn calendar_list_reads_past_the_first_page_without_all_pages() {
+    let reply = |line: &str| {
+        let events = leave_and_meetings()["value"].clone();
+        let body = if line.contains("skip=1") {
+            serde_json::json!({ "value": [events[1]] })
+        } else {
+            serde_json::json!({
+                "value": [events[0]],
+                "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/calendarView?$skip=1",
+            })
+        };
+        ("200 OK", body)
+    };
+    let args = [
+        "list",
+        "--from",
+        "2026-12-22",
+        "--tz",
+        "Asia/Tokyo",
+        "--page-size",
+        "1",
+        "--output",
+        "json",
+    ];
+    let (output, lines) = calendar_against_graph(reply, &args);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let subjects: Vec<_> = envelope["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["subject"].as_str().unwrap())
+        .collect();
+    assert_eq!(subjects, ["Leave", "Early"]);
+    assert_eq!(envelope["metadata"]["has_more"], false);
 }

@@ -292,7 +292,7 @@ async fn dispatch(
             meeting::run(command, runtime_config, profile, format, pagination).await
         }
         Commands::Calendar { command } => {
-            calendar::run(command, runtime_config, profile, format, pagination).await
+            calendar::run(command, runtime_config, profile, format).await
         }
         Commands::Notify { command } => {
             notification::run(command, runtime_config, profile, format).await

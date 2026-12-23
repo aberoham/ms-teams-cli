@@ -670,7 +670,7 @@ occurrence of a recurring meeting.
 
 ```bash
 teams calendar list
-teams calendar list --from 2026-03-16 --to 2026-03-21 --tz Europe/London --all-pages
+teams calendar list --from 2026-03-16 --to 2026-03-21 --tz Europe/London
 teams calendar list --from 2026-03-16T09:00:00Z --to 2026-03-16T17:30:00Z \
   --response accepted --response organizer --show-as busy --show-as oof
 teams calendar get <event-id> --tz Europe/London
@@ -698,11 +698,10 @@ names the scope and this login.
   print RFC 3339 times with that zone's offset, and tables show the offset too. The rules come
   from the system's time zone data, or a bundled copy where there is none, so keep the system
   up to date.
-- `list` leaves cancelled events out unless `--include-cancelled` is given. `--response`
-  (`accepted`, `tentative`, `organizer`, `declined`, `none`) and `--show-as` (`busy`,
-  `tentative`, `free`, `oof`, `workingElsewhere`) can be repeated. They filter after the events
-  are fetched, so a page can hold fewer events than `--page-size`: add `--all-pages` to see
-  every match in the range.
+- `list` prints every event in the range, whatever `--page-size` is, in order of when they start in
+  the `--tz` zone. It leaves cancelled events out unless `--include-cancelled` is given.
+  `--response` (`accepted`, `tentative`, `organizer`, `declined`, `none`) and `--show-as` (`busy`,
+  `tentative`, `free`, `oof`, `workingElsewhere`) can be repeated.
 - `free` lists the gaps of at least `--duration` minutes; `busy` lists the merged busy intervals
   with the events behind each. An event blocks when you organize it or have accepted or
   tentatively accepted it, and it is not cancelled and not shown as free. Events you declined or

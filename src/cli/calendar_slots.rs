@@ -153,7 +153,8 @@ pub fn fetch_range(from: Timestamp, to: Timestamp, tz: &TimeZone) -> (Timestamp,
         .tomorrow()
         .ok()
         .and_then(utc_day);
-    let last_day_starts = utc_day(tz.to_datetime(to).date());
+    // `to` is not in the range: at midnight, the last day is the one before.
+    let last_day_starts = utc_day(tz.to_datetime(to - second).date());
     (
         first_day_ends.map_or(from, |end| from.min(end - second)),
         last_day_starts.map_or(to, |start| to.max(start + second)),
@@ -782,6 +783,9 @@ mod tests {
             fetch_range(from, to, &zone("Asia/Tokyo")),
             (from, utc("2026-12-22T00:00:01Z"))
         );
+        // All of the 22nd in Tokyo already touches the 22nd in UTC, and has no need of the 23rd.
+        let (from, to) = (utc("2026-12-21T15:00:00Z"), utc("2026-12-22T15:00:00Z"));
+        assert_eq!(fetch_range(from, to, &zone("Asia/Tokyo")), (from, to));
         // A working day in London needs nothing more.
         let (from, to) = day();
         assert_eq!(fetch_range(from, to, &london()), (from, to));
@@ -946,6 +950,11 @@ mod tests {
     fn time_zone_names_are_checked() {
         assert_eq!(parse_tz("Europe/London").unwrap(), london());
         assert_eq!(parse_tz("UTC").unwrap(), TimeZone::UTC);
+        assert_eq!(
+            tz_name(&parse_tz("europe/london").unwrap()),
+            "Europe/London"
+        );
+        assert_eq!(tz_name(&parse_tz("US/Eastern").unwrap()), "US/Eastern");
         assert!(parse_tz("Etc/Unknown").is_err());
         let err = parse_tz("GMT Standard Time").unwrap_err();
         assert_eq!(err.exit_code(), 2);

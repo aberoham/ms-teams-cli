@@ -461,9 +461,9 @@ zone, an IANA name that defaults to the system time zone. Event times are return
 .B \-\-response
 and
 .B \-\-show\-as
-are repeatable and filter after the events are fetched, so add
-.B \-\-all\-pages
-to see every match. Cancelled events are left out unless
+are repeatable. Every event in the range is printed, whatever
+.B \-\-page\-size
+is. Cancelled events are left out unless
 .B \-\-include\-cancelled
 is given.
 .PP
