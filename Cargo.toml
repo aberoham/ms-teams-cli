@@ -41,10 +41,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 comfy-table = "8"
 indicatif = "0.18"
 chrono = { version = "0.4", features = ["serde"] }
-# The IANA database, to read `calendar --tz` names and convert event times across DST changes.
-chrono-tz = "0.10"
-# The system time zone, the default for `calendar --tz`.
-iana-time-zone = "0.1"
+# Time zones for `calendar`. It reads the system's zone data, which stays current with the system;
+# the bundled copy is for machines that have none.
+jiff = { version = "1.1", features = ["tzdb-bundle-always"] }
 uuid = { version = "1", features = ["v4"] }
 dirs = "7"
 thiserror = "2"

@@ -1,6 +1,5 @@
-use chrono::{DateTime, SubsecRound, Utc};
-use chrono_tz::Tz;
 use clap::{Args, Subcommand, ValueEnum};
+use jiff::{tz::TimeZone, Timestamp};
 use std::time::Instant;
 
 use crate::api::{self, GraphClient, PaginationOpts};
@@ -31,17 +30,17 @@ pub struct RangeArgs {
 }
 
 impl RangeArgs {
-    fn resolve(&self, now: DateTime<Utc>) -> Result<Range> {
+    fn resolve(&self, now: Timestamp) -> Result<Range> {
         let tz = slots::resolve_tz(self.tz.as_deref())?;
-        let (from, to) = slots::resolve_range(self.from.as_deref(), self.to.as_deref(), tz, now)?;
+        let (from, to) = slots::resolve_range(self.from.as_deref(), self.to.as_deref(), &tz, now)?;
         Ok(Range { from, to, tz })
     }
 }
 
 struct Range {
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
-    tz: Tz,
+    from: Timestamp,
+    to: Timestamp,
+    tz: TimeZone,
 }
 
 /// The signed-in user's answer to an invitation.
@@ -175,7 +174,8 @@ pub async fn run(
 ) -> Result<()> {
     // Arguments are checked first, so a mistyped one is a usage error rather than a sign-in
     // prompt. Whole seconds keep the minutes counted from now in step with the times printed.
-    let now = Utc::now().trunc_subsecs(0);
+    let now = Timestamp::now();
+    let now = Timestamp::from_second(now.as_second()).unwrap_or(now);
     let plan = match &cmd {
         CalendarCommand::List { range, .. }
         | CalendarCommand::Free { range, .. }
@@ -200,14 +200,15 @@ pub async fn run(
             },
             Plan::Range(range),
         ) => {
-            let page = api::calendar::list_events(
-                &client,
-                range.from,
-                range.to,
-                range.tz.name(),
-                pagination,
-            )
-            .await?;
+            // A wall-clock time in the hour the clocks repeat does not say which pass it is, so
+            // the table, which prints offsets, is worked out from UTC.
+            let zone = if format == OutputFormat::Human {
+                "UTC"
+            } else {
+                slots::tz_name(&range.tz)
+            };
+            let page =
+                api::calendar::list_events(&client, range.from, range.to, zone, pagination).await?;
             let page = Page {
                 items: filter_events(page.items, &response, &show_as, include_cancelled),
                 next_link: page.next_link,
@@ -223,7 +224,7 @@ pub async fn run(
                         "Organizer",
                         "Online",
                     ],
-                    page.items.iter().map(event_row).collect(),
+                    page.items.iter().map(|e| event_row(e, &range.tz)).collect(),
                 );
                 output::print_more_hint(&page);
             } else {
@@ -232,7 +233,7 @@ pub async fn run(
         }
 
         (CalendarCommand::Get { event_id, .. }, Plan::Zone(tz)) => {
-            let event = api::calendar::get_event(&client, &event_id, tz.name()).await?;
+            let event = api::calendar::get_event(&client, &event_id, slots::tz_name(&tz)).await?;
             output::print_success(format, &event, start);
         }
 
@@ -245,11 +246,11 @@ pub async fn run(
             Plan::Range(range),
         ) => {
             let events = api::calendar::list_all_events(&client, range.from, range.to).await?;
-            let busy = slots::busy(&events, range.from, range.to, range.tz, ignore_tentative);
+            let busy = slots::busy(&events, range.from, range.to, &range.tz, ignore_tentative)?;
             let free: Vec<FreeSlot> =
                 slots::free(&busy, range.from, range.to, slots::minimum_gap(duration))
                     .into_iter()
-                    .map(|(from, to)| slots::free_slot(from, to, range.tz))
+                    .map(|(from, to)| slots::free_slot(from, to, &range.tz))
                     .collect();
             if format == OutputFormat::Human {
                 output::table::print_table(
@@ -257,8 +258,8 @@ pub async fn run(
                     free.iter()
                         .map(|slot| {
                             vec![
-                                table_instant(&slot.start),
-                                table_instant(&slot.end),
+                                table_instant(&slot.start, &range.tz),
+                                table_instant(&slot.end, &range.tz),
                                 slot.duration_minutes.to_string(),
                             ]
                         })
@@ -277,9 +278,9 @@ pub async fn run(
         ) => {
             let events = api::calendar::list_all_events(&client, range.from, range.to).await?;
             let busy: Vec<BusyInterval> =
-                slots::busy(&events, range.from, range.to, range.tz, ignore_tentative)
+                slots::busy(&events, range.from, range.to, &range.tz, ignore_tentative)?
                     .iter()
-                    .map(|interval| slots::busy_interval(interval, range.tz))
+                    .map(|interval| slots::busy_interval(interval, &range.tz))
                     .collect();
             if format == OutputFormat::Human {
                 output::table::print_table(
@@ -287,8 +288,8 @@ pub async fn run(
                     busy.iter()
                         .map(|interval| {
                             vec![
-                                table_instant(&interval.start),
-                                table_instant(&interval.end),
+                                table_instant(&interval.start, &range.tz),
+                                table_instant(&interval.end, &range.tz),
                                 interval.duration_minutes.to_string(),
                                 interval
                                     .events
@@ -316,7 +317,7 @@ pub async fn run(
 /// What a command needs worked out before it signs in.
 enum Plan {
     Range(Range),
-    Zone(Tz),
+    Zone(TimeZone),
 }
 
 /// Refuse an ID that would address something other than an event: an empty one the whole
@@ -345,15 +346,15 @@ fn filter_events(
         .collect()
 }
 
-fn event_row(event: &Event) -> Vec<String> {
+fn event_row(event: &Event, tz: &TimeZone) -> Vec<String> {
     let all_day = event.all_day();
     let mut subject = event.subject.clone().unwrap_or_default();
     if event.cancelled() {
         subject.push_str(" (cancelled)");
     }
     vec![
-        table_event_time(event.start.as_ref(), all_day),
-        table_event_time(event.end.as_ref(), all_day),
+        table_event_time(event.start.as_ref(), all_day, tz),
+        table_event_time(event.end.as_ref(), all_day, tz),
         subject,
         event.show_as.clone().unwrap_or_default(),
         event.response().to_string(),
@@ -371,22 +372,26 @@ fn event_row(event: &Event) -> Vec<String> {
     ]
 }
 
-/// `2026-12-22 09:00` for a table cell; an all-day event shows its date alone.
-fn table_event_time(time: Option<&DateTimeTimeZone>, all_day: bool) -> String {
+/// `2026-12-22 09:00 +00:00` for a table cell; an all-day event shows its date alone.
+fn table_event_time(time: Option<&DateTimeTimeZone>, all_day: bool, tz: &TimeZone) -> String {
     let Some(time) = time else {
         return String::new();
     };
-    match slots::parse_graph_time(&time.date_time) {
-        Some(at) if all_day => at.format("%Y-%m-%d").to_string(),
-        Some(at) => at.format("%Y-%m-%d %H:%M").to_string(),
-        None => time.date_time.clone(),
+    if all_day {
+        if let Some(at) = slots::parse_graph_time(&time.date_time) {
+            return at.date().to_string();
+        }
     }
+    slots::event_instant(time, all_day, tz)
+        .map(|at| slots::table_instant(at, tz))
+        .unwrap_or_else(|| time.date_time.clone())
 }
 
-/// An RFC 3339 instant as `2026-12-22 09:00`, in the offset it was written with.
-fn table_instant(value: &str) -> String {
-    DateTime::parse_from_rfc3339(value)
-        .map(|at| at.format("%Y-%m-%d %H:%M").to_string())
+/// An RFC 3339 instant for a table cell.
+fn table_instant(value: &str, tz: &TimeZone) -> String {
+    value
+        .parse()
+        .map(|at| slots::table_instant(at, tz))
         .unwrap_or_else(|_| value.to_string())
 }
 
@@ -487,21 +492,23 @@ mod tests {
 
     #[test]
     fn table_rows_show_local_times_and_mark_all_day_and_cancelled_events() {
-        let row = event_row(&event("Standup", "accepted", "busy", false));
-        assert_eq!(row[0], "2026-12-22 09:00");
-        assert_eq!(row[1], "2026-12-22 09:30");
+        let tz = TimeZone::get("Europe/Paris").unwrap();
+        let row = event_row(&event("Standup", "accepted", "busy", false), &tz);
+        // The event is at 09:00 in London.
+        assert_eq!(row[0], "2026-12-22 10:00 +01:00");
+        assert_eq!(row[1], "2026-12-22 10:30 +01:00");
         assert_eq!(row[2], "Standup");
         assert_eq!(row[4], "accepted");
 
         let mut leave = event("Leave", "organizer", "oof", true);
         leave.is_all_day = Some(true);
-        let row = event_row(&leave);
+        let row = event_row(&leave, &tz);
         assert_eq!(row[0], "2026-12-22");
         assert_eq!(row[2], "Leave (cancelled)");
 
         assert_eq!(
-            table_instant("2026-12-22T09:00:00+00:00"),
-            "2026-12-22 09:00"
+            table_instant("2026-12-22T09:00:00+00:00", &tz),
+            "2026-12-22 10:00 +01:00"
         );
     }
 }

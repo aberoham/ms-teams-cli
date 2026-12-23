@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 use crate::config::{ensure_offline_access, DEFAULT_DELEGATED_SCOPES};
 use crate::error::{Result, TeamsError};
@@ -35,8 +35,8 @@ const READS_CALENDAR: &[&str] = &[
 ];
 
 /// The form `startDateTime` and `endDateTime` take.
-fn graph_instant(at: DateTime<Utc>) -> String {
-    at.to_rfc3339_opts(SecondsFormat::AutoSi, true)
+fn graph_instant(at: Timestamp) -> String {
+    at.to_string()
 }
 
 /// `Prefer: outlook.timezone="..."`: the zone Graph gives `start` and `end` in. Without it they
@@ -49,8 +49,8 @@ fn prefer_time_zone(time_zone: &str) -> String {
 /// occurrences. Times come back in `time_zone`.
 pub async fn list_events(
     client: &GraphClient,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
+    from: Timestamp,
+    to: Timestamp,
     time_zone: &str,
     pagination: &PaginationOpts,
 ) -> Result<Page<Event>> {
@@ -68,8 +68,8 @@ pub async fn list_events(
 pub(crate) async fn list_events_at(
     client: &GraphClient,
     url: &str,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
+    from: Timestamp,
+    to: Timestamp,
     time_zone: &str,
     pagination: &PaginationOpts,
 ) -> Result<Page<Event>> {
@@ -98,8 +98,8 @@ pub(crate) async fn list_events_at(
 /// can hold events outside the range, which [`crate::cli::calendar_slots::busy`] leaves out.
 pub async fn list_all_events(
     client: &GraphClient,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
+    from: Timestamp,
+    to: Timestamp,
 ) -> Result<Vec<Event>> {
     list_all_events_at(client, &endpoints::my_calendar_view(), from, to).await
 }
@@ -107,14 +107,15 @@ pub async fn list_all_events(
 pub(crate) async fn list_all_events_at(
     client: &GraphClient,
     url: &str,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
+    from: Timestamp,
+    to: Timestamp,
 ) -> Result<Vec<Event>> {
     let sweep = PaginationOpts {
         page_size: SWEEP_PAGE_SIZE,
         all_pages: true,
     };
-    let (from, to) = (from - Duration::days(1), to + Duration::days(1));
+    let day = SignedDuration::from_hours(24);
+    let (from, to) = (from - day, to + day);
     Ok(list_events_at(client, url, from, to, "UTC", &sweep)
         .await?
         .items)
@@ -228,13 +229,11 @@ mod tests {
         format!("header.{payload}.signature")
     }
 
-    fn utc(value: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(value)
-            .unwrap()
-            .with_timezone(&Utc)
+    fn utc(value: &str) -> Timestamp {
+        value.parse().unwrap()
     }
 
-    fn range() -> (DateTime<Utc>, DateTime<Utc>) {
+    fn range() -> (Timestamp, Timestamp) {
         (utc("2026-12-22T09:00:00Z"), utc("2026-12-22T17:00:00Z"))
     }
 
@@ -403,9 +402,9 @@ mod tests {
         assert_eq!(events.len(), 2);
 
         // The same events through the arithmetic `calendar free` runs.
-        let tz = chrono_tz::Tz::UTC;
-        let busy = crate::cli::calendar_slots::busy(&events, from, to, tz, false);
-        let gaps = crate::cli::calendar_slots::free(&busy, from, to, chrono::Duration::minutes(60));
+        let tz = &jiff::tz::TimeZone::UTC;
+        let busy = crate::cli::calendar_slots::busy(&events, from, to, tz, false).unwrap();
+        let gaps = crate::cli::calendar_slots::free(&busy, from, to, SignedDuration::from_mins(60));
         assert_eq!(
             gaps,
             [
@@ -445,11 +444,11 @@ mod tests {
         .await
         .unwrap();
 
-        let tz = chrono_tz::America::New_York;
-        let busy = crate::cli::calendar_slots::busy(&events, from, to, tz, false);
+        let tz = &jiff::tz::TimeZone::get("America/New_York").unwrap();
+        let busy = crate::cli::calendar_slots::busy(&events, from, to, tz, false).unwrap();
         assert_eq!(busy.len(), 1);
         assert_eq!((busy[0].start, busy[0].end), (from, to));
-        let gaps = crate::cli::calendar_slots::free(&busy, from, to, chrono::Duration::minutes(1));
+        let gaps = crate::cli::calendar_slots::free(&busy, from, to, SignedDuration::from_mins(1));
         assert!(gaps.is_empty(), "{gaps:?}");
     }
 
