@@ -111,13 +111,15 @@ jobs:
     strategy:
       matrix:
         include:
-          # GitHub retired the macOS 14 images on 2026-11-02 and is phasing out Intel
-          # images, so x86_64 is cross-compiled on Apple Silicon like aarch64.
+          # Both on the Intel image, whose runners stay available when arm64
+          # ones do not (Observed); aarch64 is cross-compiled, and
+          # run-apple-silicon runs it. GitHub plans to retire Intel images in
+          # autumn 2027.
           - target: x86_64-apple-darwin
-            runner: macos-latest
+            runner: macos-15-intel
             archive: tar.gz
           - target: aarch64-apple-darwin
-            runner: macos-latest
+            runner: macos-15-intel
             archive: tar.gz
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-latest
@@ -167,12 +169,12 @@ jobs:
           esac
           file "$bin"
           file "$bin" | grep -q "executable ${arch}$"
-          # The x86_64 binary runs under Rosetta 2 on Apple Silicon.
-          if [ "$arch" = x86_64 ] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
-            sudo softwareupdate --install-rosetta --agree-to-license
+          if [ "$arch" != "$(uname -m)" ]; then
+            echo "Not native to this runner; run-apple-silicon runs the signed archive."
+            exit 0
           fi
           # Only the version: a storage namespace here means a debug-namespace build.
-          version="$(arch -"$arch" "$bin" --version)"
+          version="$("$bin" --version)"
           echo "$version"
           # A mirror runs from a branch, so compare against the version tag, not the ref.
           test "$version" = "teams ${VERSION_TAG#v}"
@@ -217,7 +219,7 @@ jobs:
   sign-macos:
     name: Sign macOS ${{ matrix.target }}
     needs: build
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     # Defense in depth; the environment reviewer and tag ruleset are the boundary.
     if: github.repository_owner_id == 586805 && github.actor == 'aberoham' && github.triggering_actor == 'aberoham'
     environment: release
@@ -266,6 +268,53 @@ jobs:
       - name: Remove signing credentials
         if: always()
         run: python3 .github/scripts/macos-signing.py cleanup
+
+  # Runs the signed arm64 archive on Apple silicon. The release job does not
+  # wait for it, because GitHub at times assigns no arm64 macOS runner. A
+  # failure or a missing runner marks this run as failed after the release is
+  # out: read the log, and run the job again if it never started.
+  run-apple-silicon:
+    name: Run signed macOS aarch64-apple-darwin
+    needs: sign-macos
+    runs-on: macos-latest
+    timeout-minutes: 15
+    env:
+      TARGET: aarch64-apple-darwin
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: teams-aarch64-apple-darwin
+      - name: Run the signed binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          package="teams-${VERSION_TAG}-${TARGET}"
+          mkdir signed
+          tar xzf "${package}.tar.gz" -C signed
+          bin="signed/${package}/bin/teams"
+          codesign --verify --strict --verbose=2 "$bin"
+          version="$("$bin" --version)"
+          echo "$version"
+          test "$version" = "teams ${VERSION_TAG#v}"
+          "$bin" --help >/dev/null
+
+  # apple-silicon.yml tests the fork's own source. This tests a mirror's,
+  # and the release does not wait for it either.
+  test-mirror-apple-silicon:
+    name: Test upstream's source (Apple silicon)
+    if: inputs.release_tag != ''
+    needs: verify-tag
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: ${{ inputs.source_repository }}
+          ref: ${{ inputs.source_ref }}
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+      - run: cargo test --all-targets
 
   release:
     name: Create Release
@@ -349,6 +398,19 @@ jobs:
           files: |
             artifacts/teams-*
             artifacts/checksums-sha256.txt
+
+      # The release is out by now, so this note must not fail the job.
+      - name: Say what the release did not wait for
+        continue-on-error: true
+        shell: bash
+        run: |
+          {
+            echo "### Check Apple silicon before announcing this release"
+            echo
+            echo "This job did not wait for an arm64 Mac to run the signed Apple silicon archive."
+            echo "Check that **Run signed macOS aarch64-apple-darwin** passed in" \
+              "[this run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})."
+          } >>"$GITHUB_STEP_SUMMARY"
 
   homebrew:
     name: Update Homebrew Tap
