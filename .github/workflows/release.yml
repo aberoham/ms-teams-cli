@@ -298,6 +298,24 @@ jobs:
           test "$version" = "teams ${VERSION_TAG#v}"
           "$bin" --help >/dev/null
 
+  # apple-silicon.yml tests the fork's own source. This tests a mirror's,
+  # and the release does not wait for it either.
+  test-mirror-apple-silicon:
+    name: Test upstream's source (Apple silicon)
+    if: inputs.release_tag != ''
+    needs: verify-tag
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: ${{ inputs.source_repository }}
+          ref: ${{ inputs.source_ref }}
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+      - run: cargo test --all-targets
+
   release:
     name: Create Release
     needs: [build, sign-macos]
