@@ -111,15 +111,16 @@ jobs:
     strategy:
       matrix:
         include:
-          # Both on the Intel image, whose runners stay available when arm64
-          # ones do not (Observed); aarch64 is cross-compiled, and
-          # run-apple-silicon runs it. GitHub plans to retire Intel images in
-          # autumn 2027.
+          # The macOS jobs run on the maintainer's own runner, an arm64 Mac
+          # with a clean virtual machine per job, when the MAC_RUNNER
+          # variable names it. It runs the Intel build through Rosetta. The
+          # fallback is GitHub's Intel image, which cannot run the arm64 one.
+          # GitHub plans to retire Intel images in autumn 2027.
           - target: x86_64-apple-darwin
-            runner: macos-15-intel
+            runner: ${{ github.actor == 'aberoham' && github.triggering_actor == 'aberoham' && vars.MAC_RUNNER || 'macos-15-intel' }}
             archive: tar.gz
           - target: aarch64-apple-darwin
-            runner: macos-15-intel
+            runner: ${{ github.actor == 'aberoham' && github.triggering_actor == 'aberoham' && vars.MAC_RUNNER || 'macos-15-intel' }}
             archive: tar.gz
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-latest
@@ -169,7 +170,7 @@ jobs:
           esac
           file "$bin"
           file "$bin" | grep -q "executable ${arch}$"
-          if [ "$arch" != "$(uname -m)" ]; then
+          if [ "$arch" = arm64 ] && [ "$(uname -m)" = x86_64 ]; then
             echo "Not native to this runner; run-apple-silicon runs the signed archive."
             exit 0
           fi
@@ -219,7 +220,7 @@ jobs:
   sign-macos:
     name: Sign macOS ${{ matrix.target }}
     needs: build
-    runs-on: macos-15-intel
+    runs-on: ${{ github.actor == 'aberoham' && github.triggering_actor == 'aberoham' && vars.MAC_RUNNER || 'macos-15-intel' }}
     # Defense in depth; the environment reviewer and tag ruleset are the boundary.
     if: github.repository_owner_id == 586805 && github.actor == 'aberoham' && github.triggering_actor == 'aberoham'
     environment: release
@@ -276,7 +277,7 @@ jobs:
   run-apple-silicon:
     name: Run signed macOS aarch64-apple-darwin
     needs: sign-macos
-    runs-on: macos-latest
+    runs-on: ${{ github.actor == 'aberoham' && github.triggering_actor == 'aberoham' && vars.MAC_RUNNER || 'macos-latest' }}
     timeout-minutes: 15
     env:
       TARGET: aarch64-apple-darwin
@@ -304,7 +305,7 @@ jobs:
     name: Test upstream's source (Apple silicon)
     if: inputs.release_tag != ''
     needs: verify-tag
-    runs-on: macos-latest
+    runs-on: ${{ github.actor == 'aberoham' && github.triggering_actor == 'aberoham' && vars.MAC_RUNNER || 'macos-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -407,7 +408,8 @@ jobs:
           {
             echo "### Check Apple silicon before announcing this release"
             echo
-            echo "This job did not wait for an arm64 Mac to run the signed Apple silicon archive."
+            echo "The release did not wait for this. If the macOS jobs ran on GitHub's Intel image," \
+              "nothing else has run the Apple silicon archive."
             echo "Check that **Run signed macOS aarch64-apple-darwin** passed in" \
               "[this run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})."
           } >>"$GITHUB_STEP_SUMMARY"

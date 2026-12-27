@@ -74,14 +74,20 @@ jobs:
 
   test:
     name: Test
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
-        # The Intel image, because jobs asking for an arm64 macOS runner were
-        # often cancelled with none assigned (Observed). apple-silicon.yml
-        # runs the same tests on arm64 and holds up neither this workflow nor
-        # a release.
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
+        include:
+          - os: ubuntu-latest
+            runner: ubuntu-latest
+          # The Intel build. On the maintainer's own runner (the MAC_RUNNER
+          # variable), an arm64 Mac, it runs through Rosetta. Forks and bots
+          # always get GitHub's Intel image. apple-silicon.yml tests arm64.
+          - os: macos-intel
+            runner: ${{ github.actor == 'aberoham' && github.triggering_actor == 'aberoham' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'aberoham') && vars.MAC_RUNNER || 'macos-15-intel' }}
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            runner: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -91,6 +97,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           toolchain: stable
+          targets: ${{ matrix.target }}
+      - name: Build for the matrix's target
+        if: matrix.target
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: echo "CARGO_BUILD_TARGET=${TARGET}" >>"$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --all-targets
 
