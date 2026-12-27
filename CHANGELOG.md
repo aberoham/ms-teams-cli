@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- The macOS release archives are both built and signed on GitHub's Intel image, the Apple silicon one by cross-compilation, because arm64 macOS runners were often unavailable. The signed Apple silicon archive is still run on Apple silicon, but the release no longer waits for that.
+
 ## v0.14.0 - 2026-11-30
 
 ### Added

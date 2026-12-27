@@ -21,6 +21,13 @@ list during unconditional cleanup. It does not change certificate trust or
 import credentials into the login keychain. The public intermediate is from
 https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer.
 
+Both macOS builds are compiled and signed on GitHub's Intel image, the Apple
+silicon one by cross-compilation, because GitHub at times has no arm64 macOS
+runner to assign. The `run-apple-silicon` job runs the signed Apple silicon
+archive on arm64, and the release does not wait for it. When that job never
+started, run it again, or run the published binary on an Apple silicon Mac
+before announcing the release.
+
 The signing job also notarizes each binary with the team API key. `APPLE_NOTARY_KEY_P8_BASE64` is a `release` environment secret; `APPLE_NOTARY_KEY_ID` and `APPLE_NOTARY_ISSUER_ID` are variables. The key reaches only the sign step, and is decoded into a private temporary directory for one submission. The job fails unless Apple returns `Accepted`. A bare binary cannot be stapled, so Gatekeeper checks the ticket online the first time a quarantined copy runs.
 
 Signing runs after compilation and before release checksums are generated.
