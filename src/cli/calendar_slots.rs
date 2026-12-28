@@ -5,7 +5,7 @@
 
 use jiff::{
     civil::{Date, DateTime, Time},
-    tz::{AmbiguousOffset, TimeZone},
+    tz::{AmbiguousOffset, TimeZone, TimeZoneDatabase},
     SignedDuration, Timestamp,
 };
 
@@ -30,9 +30,17 @@ pub fn resolve_tz(arg: Option<&str>) -> Result<TimeZone> {
     }))
 }
 
-pub fn parse_tz(name: &str) -> Result<TimeZone> {
-    TimeZone::get(name.trim())
+/// The zone `name` stands for in `system`, else in the bundled data. Some Linux systems leave out
+/// older names, such as `US/Eastern`, unless a further package is installed.
+fn find_zone(system: &TimeZoneDatabase, name: &str) -> Option<TimeZone> {
+    system
+        .get(name)
+        .or_else(|_| TimeZoneDatabase::bundled().get(name))
         .ok()
+}
+
+pub fn parse_tz(name: &str) -> Result<TimeZone> {
+    find_zone(jiff::tz::db(), name.trim())
         // `Etc/Unknown` is a zone with no name and no rules.
         .filter(|tz| tz.iana_name().is_some())
         .ok_or_else(|| {
@@ -225,7 +233,7 @@ pub fn event_instant(time: &DateTimeTimeZone, all_day: bool, tz: &TimeZone) -> O
         return start_of_day(local.date(), tz);
     }
     let zone = match time.time_zone.as_deref() {
-        Some(name) => TimeZone::get(name).ok()?,
+        Some(name) => find_zone(jiff::tz::db(), name)?,
         None => TimeZone::UTC,
     };
     local_instant(local, &zone)
@@ -771,7 +779,7 @@ mod tests {
         assert_eq!(
             parse_instant(
                 "2026-12-22T09:00",
-                &jiff::tz::TimeZoneDatabase::bundled()
+                &TimeZoneDatabase::bundled()
                     .get("America/Vancouver")
                     .unwrap()
             )
@@ -991,6 +999,14 @@ mod tests {
         let err = parse_tz("GMT Standard Time").unwrap_err();
         assert_eq!(err.exit_code(), 2);
         assert!(err.to_string().contains("IANA"), "{err}");
+    }
+
+    #[test]
+    fn a_zone_the_system_lacks_comes_from_the_bundled_data() {
+        let system = TimeZoneDatabase::none();
+        let zone = find_zone(&system, "US/Eastern").unwrap();
+        assert_eq!(tz_name(&zone), "US/Eastern");
+        assert!(find_zone(&system, "GMT Standard Time").is_none());
     }
 
     /// An event fetched in another zone than UTC still lands on the right instant.

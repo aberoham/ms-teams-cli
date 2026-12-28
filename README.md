@@ -696,7 +696,7 @@ the permission, a hint names it and says how to get it.
   with a warning if that has no name. In `list` and `get`, `start` and `end` are wall-clock times
   in that zone (`{"dateTime": "2026-03-16T09:00:00.0000000", "timeZone": "Europe/London"}`).
   `free` and `busy` print RFC 3339 times with that zone's offset, and tables show the offset too.
-  The rules come from the system's time zone data, or a bundled copy where there is none, so keep
+  The rules come from the system's time zone data, or a bundled copy for a zone it lacks, so keep
   the system up to date.
 - `list` prints every event in the range, whatever `--page-size` is, in order of when they start in
   the `--tz` zone. It leaves cancelled events out unless `--include-cancelled` is given.
