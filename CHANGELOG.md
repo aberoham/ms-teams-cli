@@ -5,6 +5,9 @@
 ### Changed
 
 - The macOS release archives are built and signed on the maintainer's own Apple silicon runner, in a clean virtual machine per job, because GitHub's macOS runners were often unavailable. The Intel build is tested through Rosetta, no longer on an Intel Mac. The jobs fall back to GitHub's Intel image, where the Apple silicon archive is cross-compiled. The signed Apple silicon archive is still run on Apple silicon, but the release does not wait for that.
+### Added
+
+- `teams calendar list`, `get`, `free` and `busy` read your default calendar. `list` prints every event in a range, with each occurrence of a recurring meeting; `get` prints one event with its attendees; `free` prints the gaps of at least `--duration` minutes; and `busy` prints the merged busy intervals. They need the delegated permission `Calendars.Read`, which is not in the default login scopes: a 403 without it exits 4 with a hint that names it. Times without an offset are read in the `--tz` zone, which defaults to the system's.
 
 ## v0.14.0 - 2026-11-30
 
