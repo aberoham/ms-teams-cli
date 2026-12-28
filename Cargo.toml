@@ -1,6 +1,6 @@
 [package]
 name = "teams-cli"
-version = "0.14.0"
+version = "0.14.1-alpha.1"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
@@ -41,6 +41,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 comfy-table = "8"
 indicatif = "0.18"
 chrono = { version = "0.4", features = ["serde"] }
+# Time zones for `calendar`. It reads the system's zone data, which stays current with the system;
+# the bundled copy is for machines that have none.
+jiff = { version = "1.1", features = ["tzdb-bundle-always"] }
 uuid = { version = "1", features = ["v4"] }
 dirs = "7"
 thiserror = "2"
@@ -60,7 +63,7 @@ assert_cmd = "2"
 predicates = "3"
 # A TLS-inspecting proxy for tests/cli.rs: rcgen issues its root and leaf, rustls serves them.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
 [features]
 integration = []
