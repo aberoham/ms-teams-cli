@@ -2,12 +2,21 @@
 
 ## Unreleased
 
-### Changed
+## v0.14.1-alpha.1 - 2026-12-28
 
-- The macOS release archives are built and signed on the maintainer's own Apple silicon runner, in a clean virtual machine per job, because GitHub's macOS runners were often unavailable. The Intel build is tested through Rosetta, no longer on an Intel Mac. The jobs fall back to GitHub's Intel image, where the Apple silicon archive is cross-compiled. The signed Apple silicon archive is still run on Apple silicon, but the release does not wait for that.
+Fork prerelease: upstream v0.14.0 with the changes below. The calendar commands are proposed upstream as osodevops/ms-teams-cli#156.
+
 ### Added
 
 - `teams calendar list`, `get`, `free` and `busy` read your default calendar. `list` prints every event in a range, with each occurrence of a recurring meeting; `get` prints one event with its attendees; `free` prints the gaps of at least `--duration` minutes; and `busy` prints the merged busy intervals. They need the delegated permission `Calendars.Read`, which is not in the default login scopes: a 403 without it exits 4 with a hint that names it. Times without an offset are read in the `--tz` zone, which defaults to the system's.
+
+### Fixed
+
+- `serde_json` moves to 1.0.157, which fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+
+### Changed
+
+- The macOS release archives are built and signed on the maintainer's own Apple silicon runner, in a clean virtual machine per job, because GitHub's macOS runners were often unavailable. The Intel build is tested through Rosetta, no longer on an Intel Mac. The jobs fall back to GitHub's Intel image, where the Apple silicon archive is cross-compiled. The signed Apple silicon archive is still run on Apple silicon, but the release does not wait for that.
 
 ## v0.14.0 - 2026-11-30
 
